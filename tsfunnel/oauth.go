@@ -1,0 +1,455 @@
+package main
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"html"
+	"math/big"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+)
+
+type oauthClient struct {
+	ClientID     string   `json:"client_id"`
+	ClientName   string   `json:"client_name"`
+	RedirectURIs []string `json:"redirect_uris"`
+	CreatedAt    int64    `json:"created_at"`
+}
+
+type authCode struct {
+	Code                string
+	ClientID            string
+	RedirectURI         string
+	Scope               string
+	CodeChallenge       string
+	CodeChallengeMethod string
+	ExpiresAt           time.Time
+}
+
+type accessToken struct {
+	Token     string
+	ClientID  string
+	Scope     string
+	IssuedAt  time.Time
+	ExpiresAt time.Time
+}
+
+// OAuthServer implements lightweight OAuth 2.0 (RFC 7591 DCR + PKCE S256)
+// gated by the phone's 6-digit pairing code — matching DroidPod's pairing UX.
+type OAuthServer struct {
+	mu          sync.Mutex
+	baseURL     string
+	pairingCode string
+	clients     map[string]oauthClient
+	codes       map[string]authCode
+	tokens      map[string]accessToken
+}
+
+func NewOAuthServer(baseURL string) *OAuthServer {
+	s := &OAuthServer{
+		baseURL: strings.TrimRight(baseURL, "/"),
+		clients: make(map[string]oauthClient),
+		codes:   make(map[string]authCode),
+		tokens:  make(map[string]accessToken),
+	}
+	s.RotatePairingCode()
+	return s
+}
+
+func (s *OAuthServer) PairingCode() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.pairingCode
+}
+
+func (s *OAuthServer) RotatePairingCode() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n, err := rand.Int(rand.Reader, big.NewInt(1_000_000))
+	if err != nil {
+		s.pairingCode = "000000"
+		return s.pairingCode
+	}
+	s.pairingCode = fmt.Sprintf("%06d", n.Int64())
+	return s.pairingCode
+}
+
+func (s *OAuthServer) ActiveClients() []oauthClient {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	seen := make(map[string]oauthClient)
+	now := time.Now()
+	for tok, t := range s.tokens {
+		if now.After(t.ExpiresAt) {
+			delete(s.tokens, tok)
+			continue
+		}
+		if c, ok := s.clients[t.ClientID]; ok {
+			seen[c.ClientID] = c
+		}
+	}
+	out := make([]oauthClient, 0, len(seen))
+	for _, c := range seen {
+		out = append(out, c)
+	}
+	return out
+}
+
+func (s *OAuthServer) RevokeAll() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	count := len(s.tokens)
+	s.codes = make(map[string]authCode)
+	s.tokens = make(map[string]accessToken)
+	return count
+}
+
+func (s *OAuthServer) ValidateBearer(authHeader string) (accessToken, bool) {
+	if !strings.HasPrefix(authHeader, "Bearer ") {
+		return accessToken{}, false
+	}
+	raw := strings.TrimSpace(strings.TrimPrefix(authHeader, "Bearer "))
+	if raw == "" {
+		return accessToken{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tok, ok := s.tokens[raw]
+	if !ok || time.Now().After(tok.ExpiresAt) {
+		delete(s.tokens, raw)
+		return accessToken{}, false
+	}
+	return tok, true
+}
+
+func (s *OAuthServer) baseURLFor(r *http.Request) string {
+	if s.baseURL != "" {
+		return s.baseURL
+	}
+	scheme := "http"
+	if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		scheme = "https"
+	}
+	return scheme + "://" + r.Host
+}
+
+func (s *OAuthServer) RegisterRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/.well-known/oauth-protected-resource", s.handleProtectedResource)
+	mux.HandleFunc("/.well-known/oauth-authorization-server", s.handleAuthServerMetadata)
+	mux.HandleFunc("/register", s.handleRegister)
+	mux.HandleFunc("/authorize", s.handleAuthorize)
+	mux.HandleFunc("/token", s.handleToken)
+	mux.HandleFunc("/revoke", s.handleRevoke)
+}
+
+func (s *OAuthServer) handleProtectedResource(w http.ResponseWriter, r *http.Request) {
+	base := s.baseURLFor(r)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"resource":                 base + "/mcp",
+		"authorization_servers":    []string{base},
+		"scopes_supported":         []string{"browser:read", "browser:control"},
+		"bearer_methods_supported": []string{"header"},
+	})
+}
+
+func (s *OAuthServer) handleAuthServerMetadata(w http.ResponseWriter, r *http.Request) {
+	base := s.baseURLFor(r)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"issuer":                                base,
+		"authorization_endpoint":                base + "/authorize",
+		"token_endpoint":                        base + "/token",
+		"registration_endpoint":                 base + "/register",
+		"revocation_endpoint":                   base + "/revoke",
+		"response_types_supported":              []string{"code"},
+		"grant_types_supported":                 []string{"authorization_code"},
+		"code_challenge_methods_supported":      []string{"S256"},
+		"token_endpoint_auth_methods_supported": []string{"none"},
+		"scopes_supported":                      []string{"browser:read", "browser:control"},
+	})
+}
+
+func (s *OAuthServer) handleRegister(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		ClientName   string   `json:"client_name"`
+		RedirectURIs []string `json:"redirect_uris"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_client_metadata"})
+		return
+	}
+	if len(req.RedirectURIs) == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_redirect_uri"})
+		return
+	}
+	name := strings.TrimSpace(req.ClientName)
+	if name == "" {
+		name = "MCP Client"
+	}
+	clientID := "cli_" + randomHex(12)
+	c := oauthClient{
+		ClientID:     clientID,
+		ClientName:   name,
+		RedirectURIs: req.RedirectURIs,
+		CreatedAt:    time.Now().Unix(),
+	}
+	s.mu.Lock()
+	s.clients[clientID] = c
+	s.mu.Unlock()
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"client_id":                  c.ClientID,
+		"client_name":                c.ClientName,
+		"redirect_uris":              c.RedirectURIs,
+		"grant_types":                []string{"authorization_code"},
+		"response_types":             []string{"code"},
+		"token_endpoint_auth_method": "none",
+	})
+}
+
+func (s *OAuthServer) handleAuthorize(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		q := r.URL.Query()
+		clientID := q.Get("client_id")
+		redirectURI := q.Get("redirect_uri")
+		if !s.validClientRedirect(clientID, redirectURI) {
+			http.Error(w, "invalid client_id or redirect_uri", http.StatusBadRequest)
+			return
+		}
+		if q.Get("code_challenge_method") != "S256" || q.Get("code_challenge") == "" {
+			http.Error(w, "PKCE S256 required", http.StatusBadRequest)
+			return
+		}
+		scope := strings.TrimSpace(q.Get("scope"))
+		if scope == "" {
+			scope = "browser:read browser:control"
+		}
+		s.renderConsent(w, clientID, redirectURI, q.Get("state"), scope, q.Get("code_challenge"), q.Get("code_challenge_method"), "")
+		return
+	}
+
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "invalid form", http.StatusBadRequest)
+		return
+	}
+	clientID := r.FormValue("client_id")
+	redirectURI := r.FormValue("redirect_uri")
+	state := r.FormValue("state")
+	scope := r.FormValue("scope")
+	challenge := r.FormValue("code_challenge")
+	method := r.FormValue("code_challenge_method")
+	codeInput := strings.TrimSpace(r.FormValue("pairing_code"))
+
+	if !s.validClientRedirect(clientID, redirectURI) || method != "S256" || challenge == "" {
+		http.Error(w, "invalid authorization request", http.StatusBadRequest)
+		return
+	}
+
+	s.mu.Lock()
+	expected := s.pairingCode
+	s.mu.Unlock()
+
+	if subtle.ConstantTimeCompare([]byte(codeInput), []byte(expected)) != 1 {
+		w.WriteHeader(http.StatusForbidden)
+		s.renderConsent(w, clientID, redirectURI, state, scope, challenge, method, "Incorrect pairing code. Check the 6-digit code in BrowsAI on your phone.")
+		return
+	}
+
+	issued := "code_" + randomHex(18)
+	s.mu.Lock()
+	s.codes[issued] = authCode{
+		Code:                issued,
+		ClientID:            clientID,
+		RedirectURI:         redirectURI,
+		Scope:               scope,
+		CodeChallenge:       challenge,
+		CodeChallengeMethod: method,
+		ExpiresAt:           time.Now().Add(5 * time.Minute),
+	}
+	s.mu.Unlock()
+
+	u, _ := url.Parse(redirectURI)
+	q := u.Query()
+	q.Set("code", issued)
+	if state != "" {
+		q.Set("state", state)
+	}
+	u.RawQuery = q.Encode()
+	http.Redirect(w, r, u.String(), http.StatusFound)
+}
+
+func (s *OAuthServer) handleToken(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
+		return
+	}
+	if r.FormValue("grant_type") != "authorization_code" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported_grant_type"})
+		return
+	}
+	codeVal := r.FormValue("code")
+	verifier := r.FormValue("code_verifier")
+	clientID := r.FormValue("client_id")
+	redirectURI := r.FormValue("redirect_uri")
+
+	s.mu.Lock()
+	ac, ok := s.codes[codeVal]
+	delete(s.codes, codeVal) // single-use
+	s.mu.Unlock()
+
+	if !ok || time.Now().After(ac.ExpiresAt) || ac.ClientID != clientID || ac.RedirectURI != redirectURI {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
+		return
+	}
+
+	sum := sha256.Sum256([]byte(verifier))
+	computed := base64.RawURLEncoding.EncodeToString(sum[:])
+	if subtle.ConstantTimeCompare([]byte(computed), []byte(ac.CodeChallenge)) != 1 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant", "error_description": "PKCE verification failed"})
+		return
+	}
+
+	tok := "bai_" + randomHex(24)
+	expiresIn := 24 * time.Hour
+	s.mu.Lock()
+	s.tokens[tok] = accessToken{
+		Token:     tok,
+		ClientID:  ac.ClientID,
+		Scope:     ac.Scope,
+		IssuedAt:  time.Now(),
+		ExpiresAt: time.Now().Add(expiresIn),
+	}
+	s.mu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"access_token": tok,
+		"token_type":   "Bearer",
+		"expires_in":   int(expiresIn.Seconds()),
+		"scope":        ac.Scope,
+	})
+}
+
+func (s *OAuthServer) handleRevoke(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	_ = r.ParseForm()
+	tok := r.FormValue("token")
+	if tok != "" {
+		s.mu.Lock()
+		delete(s.tokens, tok)
+		s.mu.Unlock()
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func (s *OAuthServer) validClientRedirect(clientID, redirectURI string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c, ok := s.clients[clientID]
+	if !ok {
+		return false
+	}
+	for _, r := range c.RedirectURIs {
+		if r == redirectURI {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *OAuthServer) renderConsent(w http.ResponseWriter, clientID, redirectURI, state, scope, challenge, method, errMsg string) {
+	s.mu.Lock()
+	clientName := s.clients[clientID].ClientName
+	s.mu.Unlock()
+	if clientName == "" {
+		clientName = clientID
+	}
+
+	errBlock := ""
+	if errMsg != "" {
+		errBlock = `<div class="err">` + html.EscapeString(errMsg) + `</div>`
+	}
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	_, _ = fmt.Fprintf(w, `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BrowsAI — Approve agent</title>
+<style>
+  body{margin:0;background:#141619;color:#F1F3F5;font-family:system-ui,-apple-system,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:16px}
+  .card{background:#1C2026;border:1px solid #2A3038;border-radius:16px;max-width:400px;width:100%%;padding:24px}
+  h1{margin:0 0 8px;font-size:20px}
+  p{margin:0 0 16px;color:#9AA4B0;font-size:14px;line-height:1.45}
+  .meta{background:#141619;border:1px solid #2A3038;border-radius:10px;padding:12px;margin-bottom:16px;font-size:13px;color:#9AA4B0}
+  .meta strong{color:#F1F3F5}
+  label{display:block;font-size:13px;color:#9AA4B0;margin-bottom:6px}
+  input[type=text]{width:100%%;box-sizing:border-box;background:#141619;border:1px solid #353D47;border-radius:10px;color:#F1F3F5;padding:12px;font-size:26px;letter-spacing:0.25em;text-align:center;font-family:ui-monospace,monospace}
+  input[type=text]:focus{outline:none;border-color:#56D364}
+  button{margin-top:16px;width:100%%;background:#1F7A31;color:#fff;border:0;border-radius:10px;padding:12px;font-size:15px;font-weight:600;cursor:pointer}
+  button:hover{background:#196829}
+  .err{background:#292014;border:1px solid #543D1D;color:#F0B072;border-radius:10px;padding:10px 12px;margin-bottom:14px;font-size:13px}
+</style>
+</head>
+<body>
+  <form class="card" method="post" action="/authorize">
+    <h1>Connect to BrowsAI</h1>
+    <p><strong>%s</strong> wants to access your isolated phone browser through the MCP traffic sandbox.</p>
+    <div class="meta">Scopes: <strong>%s</strong><br>No Android Accessibility access is granted.</div>
+    %s
+    <label for="code">Enter the 6-digit pairing code shown in BrowsAI</label>
+    <input id="code" name="pairing_code" type="text" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" autocomplete="one-time-code" required autofocus>
+    <input type="hidden" name="client_id" value="%s">
+    <input type="hidden" name="redirect_uri" value="%s">
+    <input type="hidden" name="state" value="%s">
+    <input type="hidden" name="scope" value="%s">
+    <input type="hidden" name="code_challenge" value="%s">
+    <input type="hidden" name="code_challenge_method" value="%s">
+    <button type="submit">Approve and connect</button>
+  </form>
+</body>
+</html>`,
+		html.EscapeString(clientName),
+		html.EscapeString(scope),
+		errBlock,
+		html.EscapeString(clientID),
+		html.EscapeString(redirectURI),
+		html.EscapeString(state),
+		html.EscapeString(scope),
+		html.EscapeString(challenge),
+		html.EscapeString(method),
+	)
+}
+
+func randomHex(nBytes int) string {
+	b := make([]byte, nBytes)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}

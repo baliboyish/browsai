@@ -1,0 +1,15 @@
+# BrowsAI IPC & Activity Log Events (single source of truth)
+bridge.started
+bridge.stopped
+bridge.paused
+bridge.resumed
+client.paired
+client.revoked
+client.revoked_all
+traffic.blocked_scheme
+traffic.blocked_private_ip
+traffic.blocked_domain
+traffic.not_in_allowlist
+handoff.user_requested
+handoff.user_resumed
+policy.updated

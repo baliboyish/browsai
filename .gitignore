@@ -1,0 +1,19 @@
+# Go
+tsfunnel/libtsfunnel.so
+tsfunnel/browsai-server
+*.test
+
+# Android / Gradle
+android-app/.gradle/
+android-app/local.properties
+android-app/build/
+android-app/app/build/
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# OS / Editor
+.DS_Store
+.idea/
+*.iml

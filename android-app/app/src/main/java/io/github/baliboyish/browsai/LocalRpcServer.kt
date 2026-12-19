@@ -1,0 +1,292 @@
+package io.github.baliboyish.browsai
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * Shared runtime state linking BridgeService, LocalRpcServer, and MainActivity.
+ */
+object BridgeHub {
+    @Volatile var engine: WebViewEngine? = null
+    @Volatile var trafficGuard: TrafficGuard? = null
+    @Volatile var paused: Boolean = false
+    @Volatile var networkMode: String = "funnel" // "funnel" | "tailnet"
+    @Volatile var pendingUserReason: String? = null
+    @Volatile var onUserHandoff: ((String?) -> Unit)? = null
+
+    val consoleLogs = CopyOnWriteArrayList<String>()
+
+    fun recordConsole(level: String, message: String) {
+        consoleLogs.add("[$level] ${message.take(300)}")
+        while (consoleLogs.size > 200) {
+            consoleLogs.removeAt(0)
+        }
+    }
+}
+
+/**
+ * Sealed loopback RPC server (127.0.0.1:18787) that accepts JSON tool calls
+ * from the embedded Go MCP server only when `X-BrowsAI-Secret` matches.
+ */
+class LocalRpcServer(
+    private val port: Int,
+    private val secret: String,
+) {
+    private var socket: ServerSocket? = null
+    private val pool = Executors.newCachedThreadPool()
+    @Volatile private var running = false
+
+    fun start() {
+        if (running) return
+        running = true
+        pool.execute {
+            try {
+                val ss = ServerSocket(port, 16, InetAddress.getByName("127.0.0.1"))
+                socket = ss
+                while (running) {
+                    val client = ss.accept()
+                    pool.execute { handleClient(client) }
+                }
+            } catch (_: Exception) {
+                // Socket closed on stop()
+            }
+        }
+    }
+
+    fun stop() {
+        running = false
+        try {
+            socket?.close()
+        } catch (_: Exception) {
+        }
+        pool.shutdownNow()
+    }
+
+    private fun handleClient(client: Socket) {
+        client.use { s ->
+            s.soTimeout = 15_000
+            val input = BufferedInputStream(s.getInputStream())
+            val output = BufferedOutputStream(s.getOutputStream())
+            val headers = mutableMapOf<String, String>()
+            val requestLine = readLine(input) ?: return
+            var contentLength = 0
+            while (true) {
+                val line = readLine(input) ?: break
+                if (line.isEmpty()) break
+                val idx = line.indexOf(':')
+                if (idx > 0) {
+                    val k = line.substring(0, idx).trim().lowercase()
+                    val v = line.substring(idx + 1).trim()
+                    headers[k] = v
+                    if (k == "content-length") contentLength = v.toIntOrNull() ?: 0
+                }
+            }
+
+            if (!requestLine.startsWith("POST /rpc ")) {
+                writeHttp(output, 404, JSONObject().put("error", "not_found").toString())
+                return
+            }
+            if (headers["x-browsai-secret"] != secret) {
+                writeHttp(output, 403, JSONObject().put("error", "forbidden").toString())
+                return
+            }
+
+            val bodyBytes = ByteArray(contentLength.coerceIn(0, 1_048_576))
+            var read = 0
+            while (read < bodyBytes.size) {
+                val n = input.read(bodyBytes, read, bodyBytes.size - read)
+                if (n < 0) break
+                read += n
+            }
+
+            val req = try {
+                JSONObject(String(bodyBytes, 0, read))
+            } catch (_: Exception) {
+                writeHttp(output, 400, JSONObject().put("error", "invalid_json").toString())
+                return
+            }
+
+            val result = dispatch(req.optString("name"), req.optJSONObject("arguments") ?: JSONObject())
+            writeHttp(output, 200, result.toString())
+        }
+    }
+
+    private fun dispatch(name: String, args: JSONObject): JSONObject {
+        val engine = BridgeHub.engine
+        val guard = BridgeHub.trafficGuard
+
+        if (name == "browser_status") {
+            return JSONObject()
+                .put("outcome", "sent")
+                .put("mode", BridgeHub.networkMode)
+                .put("paused", BridgeHub.paused)
+                .put("url", engine?.currentUrl ?: "")
+                .put("title", engine?.currentTitle ?: "")
+                .put("pending_user_reason", BridgeHub.pendingUserReason ?: JSONObject.NULL)
+                .put("policy_mode", guard?.mode?.name?.lowercase() ?: "open_with_guard")
+        }
+
+        if (BridgeHub.paused) {
+            return JSONObject()
+                .put("outcome", "not_sent")
+                .put("error_code", "bridge_paused")
+                .put("hint", "BrowsAI is paused on the phone.")
+        }
+
+        if (engine == null) {
+            return JSONObject()
+                .put("outcome", "not_sent")
+                .put("error_code", "engine_not_ready")
+                .put("hint", "Open BrowsAI's Browser tab once.")
+        }
+
+        return when (name) {
+            "browser_navigate" -> {
+                val action = args.optString("action", "goto")
+                val out = when (action) {
+                    "back" -> engine.goBack()
+                    "forward" -> engine.goForward()
+                    "reload" -> engine.reload()
+                    else -> engine.navigate(args.optString("url"))
+                }
+                outcomeJson(out)
+            }
+            "browser_snapshot" -> {
+                val snap = awaitString { cb ->
+                    engine.snapshot(
+                        onlyInteractive = args.optBoolean("only_interactive", true),
+                        maxNodes = args.optInt("max_nodes", 120),
+                        onResult = cb,
+                    )
+                }
+                try {
+                    JSONObject(snap)
+                } catch (_: Exception) {
+                    JSONObject().put("raw", snap)
+                }
+            }
+            "browser_click" -> outcomeJson(awaitOutcome { cb -> engine.click(args.optString("ref"), cb) })
+            "browser_type" -> outcomeJson(
+                awaitOutcome { cb ->
+                    engine.type(
+                        ref = args.optString("ref"),
+                        text = args.optString("text"),
+                        clear = args.optBoolean("clear", true),
+                        submit = args.optBoolean("submit", false),
+                        onResult = cb,
+                    )
+                },
+            )
+            "browser_scroll" -> outcomeJson(
+                awaitOutcome { cb ->
+                    engine.scroll(args.optString("direction", "down"), args.optInt("amount", 500), cb)
+                },
+            )
+            "browser_screenshot" -> {
+                val b64 = engine.captureScreenshotBase64(args.optInt("max_width", 720), args.optInt("quality", 75))
+                if (b64 == null) {
+                    JSONObject().put("outcome", "not_sent").put("error_code", "no_surface")
+                } else {
+                    JSONObject().put("outcome", "sent").put("mime_type", "image/jpeg").put("data_base64", b64)
+                }
+            }
+            "browser_network_log" -> {
+                val arr = JSONArray()
+                guard?.recentLogs(args.optInt("limit", 50), args.optBoolean("only_blocked", false))?.forEach {
+                    arr.put(
+                        JSONObject()
+                            .put("ts", it.timestampMs)
+                            .put("method", it.method)
+                            .put("url", it.url)
+                            .put("blocked_reason", it.blockedReason ?: JSONObject.NULL),
+                    )
+                }
+                JSONObject().put("outcome", "sent").put("entries", arr)
+            }
+            "browser_console_log" -> {
+                val arr = JSONArray()
+                BridgeHub.consoleLogs.takeLast(args.optInt("limit", 50).coerceIn(1, 200)).forEach { arr.put(it) }
+                JSONObject().put("outcome", "sent").put("untrusted_page_data", true).put("entries", arr)
+            }
+            "browser_request_user" -> {
+                val reason = args.optString("reason", "Manual action required in Browser tab.")
+                BridgeHub.pendingUserReason = reason
+                BridgeHub.paused = true
+                BridgeHub.onUserHandoff?.invoke(reason)
+                JSONObject().put("outcome", "sent").put("reason", reason)
+            }
+            else -> JSONObject()
+                .put("outcome", "not_sent")
+                .put("error_code", "unknown_tool")
+                .put("hint", "Tool '$name' is not implemented on this build yet.")
+        }
+    }
+
+    private fun outcomeJson(o: ActionOutcome): JSONObject {
+        return JSONObject()
+            .put("outcome", o.outcome)
+            .apply {
+                if (o.errorCode != null) put("error_code", o.errorCode)
+                if (o.hint != null) put("hint", o.hint)
+            }
+    }
+
+    private fun awaitString(block: ((String) -> Unit) -> Unit): String {
+        val latch = CountDownLatch(1)
+        val ref = AtomicReference("{}")
+        block {
+            ref.set(it)
+            latch.countDown()
+        }
+        latch.await(10, TimeUnit.SECONDS)
+        return ref.get()
+    }
+
+    private fun awaitOutcome(block: ((ActionOutcome) -> Unit) -> Unit): ActionOutcome {
+        val latch = CountDownLatch(1)
+        val ref = AtomicReference(ActionOutcome("unknown", "timeout", "WebView did not respond in time."))
+        block {
+            ref.set(it)
+            latch.countDown()
+        }
+        latch.await(10, TimeUnit.SECONDS)
+        return ref.get()
+    }
+
+    private fun readLine(input: BufferedInputStream): String? {
+        val sb = StringBuilder()
+        while (true) {
+            val c = input.read()
+            if (c < 0) return if (sb.isEmpty()) null else sb.toString()
+            if (c == '\n'.code) return sb.toString().trimEnd('\r')
+            sb.append(c.toChar())
+        }
+    }
+
+    private fun writeHttp(output: BufferedOutputStream, status: Int, body: String) {
+        val bytes = body.toByteArray(Charsets.UTF_8)
+        val reason = when (status) {
+            200 -> "OK"
+            400 -> "Bad Request"
+            403 -> "Forbidden"
+            404 -> "Not Found"
+            else -> "OK"
+        }
+        output.write(
+            ("HTTP/1.1 $status $reason\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n")
+                .toByteArray(Charsets.US_ASCII),
+        )
+        output.write(bytes)
+        output.flush()
+    }
+}
