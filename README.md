@@ -78,6 +78,15 @@ BROWSAI_MODE=local BROWSAI_LISTEN_ADDR=127.0.0.1:8787 go run .
 
 *(Pass `BROWSAI_ALLOW_UNAUTH=1` only for isolated local debugging.)*
 
+## Pairing your AI (easiest path)
+
+1. In the app's **Home** tab, wait for **LIVE** and your MCP URL, then tap **Copy AI pairing prompt**.
+2. Paste that prompt into your AI client (Claude / ChatGPT / Gemini connector, Muse, OpenCode, …). It tells the AI to register itself, open the consent page, and **ask you** for the 6-digit code.
+3. Read the 6-digit code from the BrowsAI Home screen and give it to the AI (or type it on the consent page yourself). The code is never inside the copied prompt — that step stays manual on purpose.
+4. After pairing, ask the AI to call `browser_status` to verify the connection.
+
+Note: tokens currently live in memory, so restarting the BrowsAI app process requires pairing again (per-client token persistence is on the roadmap).
+
 ## Status
 
 - **Phase 1 & 1b (done):** MCP contract specs, Go MCP server + traffic sandbox + OAuth 2.0 (DCR, PKCE S256, 6-digit pairing consent) + sealed control plane, Kotlin `WebViewEngine` + `LocalRpcServer` + `Home | Browser | Settings` UI, GitHub Actions CI.
