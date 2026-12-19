@@ -250,9 +250,9 @@ class MainActivity : AppCompatActivity() {
         welcomeScreen = WelcomeScreenView(
             context = this,
             version = try {
-                packageManager.getPackageInfo(packageName, 0).versionName ?: "0.3.6"
+                packageManager.getPackageInfo(packageName, 0).versionName ?: "0.3.7"
             } catch (_: Exception) {
-                "0.3.6"
+                "0.3.7"
             },
             onEnter = { dismissWelcomeScreen() },
             onQuickPair = { quickPairFromWelcome() },
@@ -484,7 +484,7 @@ class MainActivity : AppCompatActivity() {
         val version = try {
             packageManager.getPackageInfo(packageName, 0).versionName
         } catch (_: Exception) {
-            "0.3.5"
+            "0.3.7"
         }
         val versionChip = TextView(this).apply {
             text = "v$version"
