@@ -85,7 +85,7 @@ BROWSAI_MODE=local BROWSAI_LISTEN_ADDR=127.0.0.1:8787 go run .
 3. Read the 6-digit code from the BrowsAI Home screen and give it to the AI (or type it on the consent page yourself). The code is never inside the copied prompt — that step stays manual on purpose.
 4. After pairing, ask the AI to call `browser_status` to verify the connection.
 
-Note: tokens currently live in memory, so restarting the BrowsAI app process requires pairing again (per-client token persistence is on the roadmap).
+Paired clients persist across app restarts (tokens are stored as hashes on-device). Access tokens last 30 days and are renewed by a rotating 90-day refresh token where the client supports it, so pairing is normally a one-time step per client. Tap **Revoke All** in the app to cut access instantly.
 
 ## Status
 
