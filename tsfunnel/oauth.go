@@ -9,9 +9,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"log"
 	"math/big"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -34,12 +38,32 @@ type authCode struct {
 	ExpiresAt           time.Time
 }
 
+// accessToken is stored keyed by hashToken(raw token); the Token field holds
+// that same hash, never the bearer secret itself.
 type accessToken struct {
 	Token     string
 	ClientID  string
 	Scope     string
 	IssuedAt  time.Time
 	ExpiresAt time.Time
+}
+
+type persistedToken struct {
+	Hash      string `json:"hash"`
+	ClientID  string `json:"client_id"`
+	Scope     string `json:"scope"`
+	IssuedAt  int64  `json:"issued_at"`
+	ExpiresAt int64  `json:"expires_at"`
+}
+
+type persistedOAuth struct {
+	Clients []oauthClient    `json:"clients"`
+	Tokens  []persistedToken `json:"tokens"`
+}
+
+func hashToken(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
 }
 
 // OAuthServer implements lightweight OAuth 2.0 (RFC 7591 DCR + PKCE S256)
@@ -50,7 +74,8 @@ type OAuthServer struct {
 	pairingCode string
 	clients     map[string]oauthClient
 	codes       map[string]authCode
-	tokens      map[string]accessToken
+	tokens      map[string]accessToken // keyed by token hash
+	storePath   string                 // optional JSON persistence (clients + token hashes)
 }
 
 func NewOAuthServer(baseURL string) *OAuthServer {
@@ -62,6 +87,92 @@ func NewOAuthServer(baseURL string) *OAuthServer {
 	}
 	s.RotatePairingCode()
 	return s
+}
+
+// SetStorePath enables persistence of registered clients and issued tokens
+// (as hashes) to path, loading any existing state. This lets paired clients
+// survive app restarts/reboots without re-pairing; pairing codes and
+// short-lived authorization codes are deliberately not persisted.
+func (s *OAuthServer) SetStorePath(path string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.storePath = path
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		_ = os.MkdirAll(dir, 0o700)
+	}
+	s.loadLocked()
+}
+
+func (s *OAuthServer) loadLocked() {
+	if s.storePath == "" {
+		return
+	}
+	raw, err := os.ReadFile(s.storePath)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Printf("oauth store load %s: %v (starting empty)", s.storePath, err)
+		}
+		return
+	}
+	var data persistedOAuth
+	if err := json.Unmarshal(raw, &data); err != nil {
+		log.Printf("oauth store parse %s: %v (starting empty)", s.storePath, err)
+		return
+	}
+	now := time.Now()
+	for _, c := range data.Clients {
+		s.clients[c.ClientID] = c
+	}
+	for _, t := range data.Tokens {
+		exp := time.Unix(t.ExpiresAt, 0)
+		if now.After(exp) {
+			continue
+		}
+		s.tokens[t.Hash] = accessToken{
+			Token:     t.Hash,
+			ClientID:  t.ClientID,
+			Scope:     t.Scope,
+			IssuedAt:  time.Unix(t.IssuedAt, 0),
+			ExpiresAt: exp,
+		}
+	}
+}
+
+// saveLocked persists clients + token hashes. Caller must hold s.mu.
+func (s *OAuthServer) saveLocked() {
+	if s.storePath == "" {
+		return
+	}
+	data := persistedOAuth{}
+	for _, c := range s.clients {
+		data.Clients = append(data.Clients, c)
+	}
+	sort.Slice(data.Clients, func(i, j int) bool { return data.Clients[i].ClientID < data.Clients[j].ClientID })
+	for hash, t := range s.tokens {
+		data.Tokens = append(data.Tokens, persistedToken{
+			Hash:      hash,
+			ClientID:  t.ClientID,
+			Scope:     t.Scope,
+			IssuedAt:  t.IssuedAt.Unix(),
+			ExpiresAt: t.ExpiresAt.Unix(),
+		})
+	}
+	sort.Slice(data.Tokens, func(i, j int) bool { return data.Tokens[i].Hash < data.Tokens[j].Hash })
+	raw, err := json.MarshalIndent(data, "", "  ")
+	if err != nil {
+		log.Printf("oauth store marshal: %v", err)
+		return
+	}
+	tmp := s.storePath + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		log.Printf("oauth store write %s: %v", tmp, err)
+		return
+	}
+	_ = os.Chmod(tmp, 0o600)
+	if err := os.Rename(tmp, s.storePath); err != nil {
+		log.Printf("oauth store rename %s -> %s: %v", tmp, s.storePath, err)
+		_ = os.Remove(tmp)
+	}
 }
 
 func (s *OAuthServer) SetBaseURL(baseURL string) {
@@ -93,14 +204,19 @@ func (s *OAuthServer) ActiveClients() []oauthClient {
 	defer s.mu.Unlock()
 	seen := make(map[string]oauthClient)
 	now := time.Now()
+	changed := false
 	for tok, t := range s.tokens {
 		if now.After(t.ExpiresAt) {
 			delete(s.tokens, tok)
+			changed = true
 			continue
 		}
 		if c, ok := s.clients[t.ClientID]; ok {
 			seen[c.ClientID] = c
 		}
+	}
+	if changed {
+		s.saveLocked()
 	}
 	out := make([]oauthClient, 0, len(seen))
 	for _, c := range seen {
@@ -115,6 +231,7 @@ func (s *OAuthServer) RevokeAll() int {
 	count := len(s.tokens)
 	s.codes = make(map[string]authCode)
 	s.tokens = make(map[string]accessToken)
+	s.saveLocked()
 	return count
 }
 
@@ -128,9 +245,13 @@ func (s *OAuthServer) ValidateBearer(authHeader string) (accessToken, bool) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	tok, ok := s.tokens[raw]
+	hash := hashToken(raw)
+	tok, ok := s.tokens[hash]
 	if !ok || time.Now().After(tok.ExpiresAt) {
-		delete(s.tokens, raw)
+		if ok {
+			delete(s.tokens, hash)
+			s.saveLocked()
+		}
 		return accessToken{}, false
 	}
 	return tok, true
@@ -212,6 +333,7 @@ func (s *OAuthServer) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	s.mu.Lock()
 	s.clients[clientID] = c
+	s.saveLocked()
 	s.mu.Unlock()
 
 	writeJSON(w, http.StatusCreated, map[string]any{
@@ -337,13 +459,14 @@ func (s *OAuthServer) handleToken(w http.ResponseWriter, r *http.Request) {
 	tok := "bai_" + randomHex(24)
 	expiresIn := 24 * time.Hour
 	s.mu.Lock()
-	s.tokens[tok] = accessToken{
-		Token:     tok,
+	s.tokens[hashToken(tok)] = accessToken{
+		Token:     hashToken(tok),
 		ClientID:  ac.ClientID,
 		Scope:     ac.Scope,
 		IssuedAt:  time.Now(),
 		ExpiresAt: time.Now().Add(expiresIn),
 	}
+	s.saveLocked()
 	s.mu.Unlock()
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -363,7 +486,8 @@ func (s *OAuthServer) handleRevoke(w http.ResponseWriter, r *http.Request) {
 	tok := r.FormValue("token")
 	if tok != "" {
 		s.mu.Lock()
-		delete(s.tokens, tok)
+		delete(s.tokens, hashToken(tok))
+		s.saveLocked()
 		s.mu.Unlock()
 	}
 	w.WriteHeader(http.StatusOK)

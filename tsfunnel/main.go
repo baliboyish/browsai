@@ -41,6 +41,7 @@ func main() {
 	}
 
 	oauth := NewOAuthServer(publicURL)
+	oauth.SetStorePath(filepath.Join(stateDir, "oauth-clients.json"))
 	srv := NewMCPServer(policy, rpcAddr, rpcSecret, initRaw, toolsRaw)
 	if !allowUnauth {
 		srv.OAuth = oauth
@@ -70,8 +71,8 @@ func main() {
 		go ts.Start(context.Background(), mux, oauth)
 	}
 
-	log.Printf("BrowsAI MCP server (%s) mode=%s oauth=%v pairing_code=%s listening on http://%s/mcp",
-		serverVersion, mode, !allowUnauth, oauth.PairingCode(), listenAddr)
+	log.Printf("BrowsAI MCP server (%s) mode=%s oauth=%v listening on http://%s/mcp",
+		serverVersion, mode, !allowUnauth, listenAddr)
 	log.Fatal(http.ListenAndServe(listenAddr, mux))
 }
 
