@@ -97,6 +97,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var homeView: View
     private lateinit var browserView: View
     private lateinit var settingsView: View
+    private lateinit var welcomeScreen: WelcomeScreenView
 
     private lateinit var statusBanner: LinearLayout
     private lateinit var statusTitle: TextView
@@ -246,6 +247,26 @@ class MainActivity : AppCompatActivity() {
             addView(buildBottomDock(), dockParams)
         }
 
+        welcomeScreen = WelcomeScreenView(
+            context = this,
+            version = try {
+                packageManager.getPackageInfo(packageName, 0).versionName ?: "0.3.6"
+            } catch (_: Exception) {
+                "0.3.6"
+            },
+            onEnter = { dismissWelcomeScreen() },
+            onQuickPair = { quickPairFromWelcome() },
+        )
+        root.addView(welcomeScreen, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+        ))
+        ViewCompat.setOnApplyWindowInsetsListener(welcomeScreen) { view, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            view.setPadding(0, bars.top, 0, bars.bottom)
+            insets
+        }
+
         // Edge-to-edge (forced on targetSdk 35): pad content below the
         // status bar and lift the dock above the navigation bar, instead
         // of drawing the top bar underneath the clock/icons.
@@ -270,12 +291,18 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        if (::welcomeScreen.isInitialized && welcomeScreen.visibility == View.VISIBLE) {
+            welcomeScreen.setAnimationsRunning(true)
+        }
         polling = true
         mainHandler.post(pollTask)
     }
 
     override fun onStop() {
         polling = false
+        if (::welcomeScreen.isInitialized && welcomeScreen.visibility == View.VISIBLE) {
+            welcomeScreen.setAnimationsRunning(false)
+        }
         mainHandler.removeCallbacks(pollTask)
         mainHandler.removeCallbacks(hidePairingRunnable)
         super.onStop()
@@ -288,6 +315,33 @@ class MainActivity : AppCompatActivity() {
         } else {
             startService(serviceIntent)
         }
+    }
+
+    private fun dismissWelcomeScreen() {
+        if (!::welcomeScreen.isInitialized || welcomeScreen.visibility != View.VISIBLE) return
+        welcomeScreen.animate().alpha(0f).setDuration(260).withEndAction {
+            welcomeScreen.visibility = View.GONE
+            welcomeScreen.alpha = 1f
+            welcomeScreen.setAnimationsRunning(false)
+        }.start()
+    }
+
+    private fun showWelcomeScreen() {
+        if (!::welcomeScreen.isInitialized) return
+        welcomeScreen.alpha = 0f
+        welcomeScreen.visibility = View.VISIBLE
+        welcomeScreen.setAnimationsRunning(true)
+        welcomeScreen.animate().alpha(1f).setDuration(260).start()
+    }
+
+    private fun quickPairFromWelcome() {
+        dismissWelcomeScreen()
+        showTab(0)
+        pairingVisible = true
+        mainHandler.removeCallbacks(hidePairingRunnable)
+        mainHandler.postDelayed(hidePairingRunnable, 30_000)
+        renderPairing(true)
+        Toast.makeText(this, "Pairing code shown on Home", Toast.LENGTH_SHORT).show()
     }
 
     private fun restartBridgeService() {
@@ -488,6 +542,18 @@ class MainActivity : AppCompatActivity() {
         }
         pillContainer.addView(pillText)
         bar.addView(pillContainer)
+        val welcomeButton = TextView(this).apply {
+            text = "Welcome"
+            textSize = 9.5f
+            typeface = Typeface.MONOSPACE
+            setTextColor(colGreenText)
+            setPadding(dp(8), dp(6), dp(0), dp(6))
+            isClickable = true
+            isFocusable = true
+            contentDescription = "Return to BrowsAI welcome screen"
+            setOnClickListener { showWelcomeScreen() }
+        }
+        bar.addView(welcomeButton)
         return bar
     }
 
