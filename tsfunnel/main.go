@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"log"
 	"net/http"
 	"os"
@@ -14,7 +15,9 @@ func main() {
 	rpcAddr := os.Getenv("BROWSAI_RPC_ADDR")
 	rpcSecret := os.Getenv("BROWSAI_SECRET")
 	contractDir := envOr("BROWSAI_CONTRACT_DIR", "../contract")
-	mode := envOr("BROWSAI_MODE", "tailnet") // funnel | tailnet | local
+	mode := envOr("BROWSAI_MODE", "funnel") // funnel | tailnet | local
+	hostname := envOr("BROWSAI_HOSTNAME", "browsai")
+	stateDir := envOr("BROWSAI_STATE_DIR", "./tsnet-state")
 	publicURL := strings.TrimSpace(os.Getenv("BROWSAI_PUBLIC_URL"))
 	allowUnauth := os.Getenv("BROWSAI_ALLOW_UNAUTH") == "1"
 
@@ -42,12 +45,19 @@ func main() {
 		srv.OAuth = oauth
 	}
 
+	mux := http.NewServeMux()
+	oauth.RegisterRoutes(mux)
+	mux.Handle("/mcp", srv)
+
+	ts := NewTSRunner(mode, hostname, stateDir)
 	ctl := &ControlServer{
 		Secret: rpcSecret,
 		Mode:   mode,
 		OAuth:  oauth,
 		MCP:    srv,
+		TS:     ts,
 	}
+
 	go func() {
 		log.Printf("BrowsAI control plane listening on http://%s", controlAddr)
 		if err := http.ListenAndServe(controlAddr, ctl.Handler()); err != nil {
@@ -55,9 +65,9 @@ func main() {
 		}
 	}()
 
-	mux := http.NewServeMux()
-	oauth.RegisterRoutes(mux)
-	mux.Handle("/mcp", srv)
+	if mode == "funnel" || mode == "tailnet" {
+		go ts.Start(context.Background(), mux, oauth)
+	}
 
 	log.Printf("BrowsAI MCP server (%s) mode=%s oauth=%v pairing_code=%s listening on http://%s/mcp",
 		serverVersion, mode, !allowUnauth, oauth.PairingCode(), listenAddr)

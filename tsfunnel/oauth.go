@@ -64,6 +64,12 @@ func NewOAuthServer(baseURL string) *OAuthServer {
 	return s
 }
 
+func (s *OAuthServer) SetBaseURL(baseURL string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.baseURL = strings.TrimRight(baseURL, "/")
+}
+
 func (s *OAuthServer) PairingCode() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()

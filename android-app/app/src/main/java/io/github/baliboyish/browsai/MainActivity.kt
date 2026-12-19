@@ -1,12 +1,17 @@
 package io.github.baliboyish.browsai
 
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -19,11 +24,15 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import java.util.concurrent.Executors
 
 /**
  * BrowsAI main shell with Home | Browser | Settings tabs styled with
  * DroidPod's dark utility palette (#141619 ground, #1C2026 cards, #1F7A31 green).
+ * Polls the embedded Go control plane (127.0.0.1:18788) for live Tailscale
+ * login URL, HTTPS MCP URL, 6-digit pairing code, and active client count.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -40,6 +49,12 @@ class MainActivity : AppCompatActivity() {
     private val colAmberSurface = Color.parseColor("#292014")
     private val colAmberStroke = Color.parseColor("#543D1D")
     private val colAmberText = Color.parseColor("#F0B072")
+    private val colBlue = Color.parseColor("#6CB6FF")
+    private val colRed = Color.parseColor("#F87171")
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val bgExec = Executors.newSingleThreadExecutor()
+    private var polling = false
 
     private lateinit var webView: WebView
     private val trafficGuard = TrafficGuard()
@@ -57,12 +72,33 @@ class MainActivity : AppCompatActivity() {
     private lateinit var statusTitle: TextView
     private lateinit var statusSub: TextView
     private lateinit var pauseBtn: Button
+
+    private lateinit var tsAuthBtn: Button
+    private lateinit var pairingCodeText: TextView
+    private lateinit var mcpUrlText: TextView
+    private lateinit var clientsText: TextView
+    private var currentAuthUrl: String = ""
+    private var currentMcpUrl: String = ""
+
     private lateinit var handoffBanner: LinearLayout
     private lateinit var handoffText: TextView
     private lateinit var urlInput: EditText
     private lateinit var blocklistInput: EditText
     private lateinit var modeFunnelBtn: Button
     private lateinit var modeTailnetBtn: Button
+
+    private val pollTask = object : Runnable {
+        override fun run() {
+            if (!polling) return
+            bgExec.execute {
+                val st = ControlClient.status()
+                mainHandler.post {
+                    if (st != null) applyControlStatus(st)
+                }
+            }
+            mainHandler.postDelayed(this, 2000)
+        }
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -124,17 +160,62 @@ class MainActivity : AppCompatActivity() {
         showTab(0)
         updateStatusBanner()
         updateModeButtons()
+        startBridgeService()
 
+        if (savedInstanceState == null) {
+            webView.loadUrl("https://example.com")
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        polling = true
+        mainHandler.post(pollTask)
+    }
+
+    override fun onStop() {
+        polling = false
+        mainHandler.removeCallbacks(pollTask)
+        super.onStop()
+    }
+
+    private fun startBridgeService() {
         val serviceIntent = Intent(this, BridgeService::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             startForegroundService(serviceIntent)
         } else {
             startService(serviceIntent)
         }
+    }
 
-        if (savedInstanceState == null) {
-            webView.loadUrl("https://example.com")
+    private fun restartBridgeService() {
+        stopService(Intent(this, BridgeService::class.java))
+        mainHandler.postDelayed({ startBridgeService() }, 300)
+    }
+
+    private fun applyControlStatus(st: org.json.JSONObject) {
+        val backendState = st.optString("backend_state", "Starting")
+        val authUrl = st.optString("auth_url", "")
+        val mcpUrl = st.optString("mcp_url", "")
+        val pairing = st.optString("pairing_code", "------")
+        val tsError = st.optString("ts_error", "")
+        val paused = st.optBoolean("paused", BridgeHub.paused)
+        val clients = st.optJSONArray("clients")?.length() ?: 0
+
+        BridgeHub.paused = paused
+        currentAuthUrl = authUrl
+        currentMcpUrl = mcpUrl
+
+        pairingCodeText.text = pairing
+        clientsText.text = if (clients == 1) "1 paired agent" else "$clients paired agents"
+        mcpUrlText.text = when {
+            mcpUrl.isNotEmpty() -> mcpUrl
+            tsError.isNotEmpty() -> "Error: $tsError"
+            backendState == "NeedsLogin" -> "Sign in to Tailscale to get your HTTPS MCP URL"
+            else -> "Waiting for Tailscale ($backendState)…"
         }
+        tsAuthBtn.visibility = if (authUrl.isNotEmpty()) View.VISIBLE else View.GONE
+        updateStatusBanner(backendState)
     }
 
     private fun buildTopBar(): View {
@@ -202,11 +283,13 @@ class MainActivity : AppCompatActivity() {
             setTextColor(colText)
             background = roundRect(colSurface, colStroke, dp(8))
             setOnClickListener {
-                BridgeHub.paused = !BridgeHub.paused
-                if (!BridgeHub.paused) {
+                val next = !BridgeHub.paused
+                BridgeHub.paused = next
+                if (!next) {
                     BridgeHub.pendingUserReason = null
                     handoffBanner.visibility = View.GONE
                 }
+                bgExec.execute { ControlClient.setPaused(next) }
                 updateStatusBanner()
             }
         }
@@ -214,30 +297,130 @@ class MainActivity : AppCompatActivity() {
         statusBanner.addView(pauseBtn)
         col.addView(statusBanner)
 
-        val infoCard = card().apply {
-            addView(sectionHeading("MCP Traffic Sandbox"))
-            addView(
-                bodyText(
-                    "Open web + automatic safety guard.\n" +
-                        "• Blocks file://, content://, intent://, javascript:, data:\n" +
-                        "• Blocks localhost, home LAN, and Tailscale internal IPs\n" +
-                        "• Zero Android Accessibility permissions required",
-                ),
-            )
-            val openBtn = Button(this@MainActivity).apply {
-                text = "Open live Browser tab"
+        // Connect card (Tailscale login + live pairing code + MCP URL)
+        val connectCard = card().apply {
+            addView(sectionHeading("Connect your AI agent"))
+
+            tsAuthBtn = Button(this@MainActivity).apply {
+                text = "Sign in to Tailscale"
                 isAllCaps = false
                 setTextColor(Color.WHITE)
                 background = roundRect(colGreen, colGreen, dp(10))
-                setOnClickListener { showTab(1) }
+                visibility = View.GONE
+                setOnClickListener {
+                    if (currentAuthUrl.isNotEmpty()) {
+                        startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(currentAuthUrl)))
+                    }
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(10) }
+            }
+            addView(tsAuthBtn)
+
+            addView(labelText("6-digit pairing code (enter on consent page only)"))
+            val codeRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            pairingCodeText = TextView(this@MainActivity).apply {
+                text = "------"
+                textSize = 30f
+                typeface = Typeface.MONOSPACE
+                setTextColor(colText)
+                letterSpacing = 0.2f
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val newCodeBtn = inlineButton("New") {
+                bgExec.execute {
+                    val res = ControlClient.rotateCode()
+                    val code = res?.optString("pairing_code")
+                    if (!code.isNullOrEmpty()) {
+                        mainHandler.post { pairingCodeText.text = code }
+                    }
+                }
+            }
+            codeRow.addView(pairingCodeText)
+            codeRow.addView(newCodeBtn)
+            addView(codeRow)
+
+            addView(labelText("MCP URL"))
+            val urlRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            mcpUrlText = TextView(this@MainActivity).apply {
+                text = "Starting Tailscale…"
+                textSize = 12f
+                typeface = Typeface.MONOSPACE
+                setTextColor(colDim)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val copyUrlBtn = inlineButton("Copy") {
+                val toCopy = if (currentMcpUrl.isNotEmpty()) currentMcpUrl else "http://127.0.0.1:${BridgeService.MCP_PORT}/mcp"
+                val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("BrowsAI MCP URL", toCopy))
+                Toast.makeText(this@MainActivity, "Copied MCP URL", Toast.LENGTH_SHORT).show()
+            }
+            urlRow.addView(mcpUrlText)
+            urlRow.addView(copyUrlBtn)
+            addView(urlRow)
+        }
+        col.addView(connectCard)
+
+        // Access & Protection card
+        val accessCard = card().apply {
+            addView(sectionHeading("Access & Traffic Sandbox"))
+            clientsText = bodyText("0 paired agents")
+            addView(clientsText)
+            addView(
+                bodyText(
+                    "Open web + automatic safety guard. No Android Accessibility permissions.\n" +
+                        "Blocks file://, content://, intent://, localhost, LAN, and Tailscale internal IPs.",
+                ),
+            )
+            val btnRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                 ).apply { topMargin = dp(12) }
             }
-            addView(openBtn)
+            val revokeBtn = Button(this@MainActivity).apply {
+                text = "Revoke All"
+                isAllCaps = false
+                setTextColor(colRed)
+                background = roundRect(colBg, colStroke, dp(10))
+                setOnClickListener {
+                    bgExec.execute {
+                        val res = ControlClient.revokeAll()
+                        mainHandler.post {
+                            val code = res?.optString("pairing_code")
+                            if (!code.isNullOrEmpty()) pairingCodeText.text = code
+                            clientsText.text = "0 paired agents"
+                            Toast.makeText(this@MainActivity, "All agents revoked", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { rightMargin = dp(6) }
+            }
+            val openBtn = Button(this@MainActivity).apply {
+                text = "Open Browser"
+                isAllCaps = false
+                setTextColor(Color.WHITE)
+                background = roundRect(colGreen, colGreen, dp(10))
+                setOnClickListener { showTab(1) }
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { leftMargin = dp(6) }
+            }
+            btnRow.addView(revokeBtn)
+            btnRow.addView(openBtn)
+            addView(btnRow)
         }
-        col.addView(infoCard)
+        col.addView(accessCard)
+
         scroll.addView(col)
         return scroll
     }
@@ -269,6 +452,7 @@ class MainActivity : AppCompatActivity() {
                 BridgeHub.pendingUserReason = null
                 BridgeHub.paused = false
                 handoffBanner.visibility = View.GONE
+                bgExec.execute { ControlClient.setPaused(false) }
                 updateStatusBanner()
             }
         }
@@ -319,8 +503,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         val networkCard = card().apply {
-            addView(sectionHeading("Network mode (Tailscale)"))
-            addView(bodyText("Switch between Public Funnel (for cloud agents) and Tailnet Only (private network)."))
+            addView(sectionHeading("Network mode (embedded Tailscale)"))
+            addView(bodyText("Public Funnel lets cloud agents (Muse, Claude, ChatGPT, Gemini) connect. Tailnet Only restricts access to your private tailnet. Changing mode restarts the bridge."))
             val row = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 layoutParams = LinearLayout.LayoutParams(
@@ -332,9 +516,11 @@ class MainActivity : AppCompatActivity() {
                 text = "Public Funnel"
                 isAllCaps = false
                 setOnClickListener {
-                    BridgeHub.networkMode = "funnel"
-                    updateModeButtons()
-                    updateStatusBanner()
+                    if (BridgeHub.networkMode != "funnel") {
+                        BridgeHub.networkMode = "funnel"
+                        updateModeButtons()
+                        restartBridgeService()
+                    }
                 }
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                     .apply { rightMargin = dp(6) }
@@ -343,9 +529,11 @@ class MainActivity : AppCompatActivity() {
                 text = "Tailnet Only"
                 isAllCaps = false
                 setOnClickListener {
-                    BridgeHub.networkMode = "tailnet"
-                    updateModeButtons()
-                    updateStatusBanner()
+                    if (BridgeHub.networkMode != "tailnet") {
+                        BridgeHub.networkMode = "tailnet"
+                        updateModeButtons()
+                        restartBridgeService()
+                    }
                 }
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                     .apply { leftMargin = dp(6) }
@@ -358,7 +546,7 @@ class MainActivity : AppCompatActivity() {
 
         val blockCard = card().apply {
             addView(sectionHeading("Owner domain blocklist"))
-            addView(bodyText("Comma-separated domains the AI may never visit (e.g. mybank.com, *.internal.co)."))
+            addView(bodyText("Comma-separated domains the AI may never visit (e.g. mybank.com, *.internal.co). Applied to both Go and WebView."))
             blocklistInput = EditText(this@MainActivity).apply {
                 hint = "mybank.com, *.example.org"
                 setHintTextColor(colDim)
@@ -377,11 +565,14 @@ class MainActivity : AppCompatActivity() {
                 setTextColor(Color.WHITE)
                 background = roundRect(colGreen, colGreen, dp(10))
                 setOnClickListener {
-                    trafficGuard.blocklist = blocklistInput.text.toString()
+                    val domains = blocklistInput.text.toString()
                         .split(",")
                         .map { it.trim().lowercase() }
                         .filter { it.isNotEmpty() }
                         .toSet()
+                    trafficGuard.blocklist = domains
+                    bgExec.execute { ControlClient.setPolicy("open_with_guard", domains) }
+                    Toast.makeText(this@MainActivity, "Blocklist updated (${domains.size})", Toast.LENGTH_SHORT).show()
                 }
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
@@ -407,7 +598,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun updateStatusBanner() {
+    private fun updateStatusBanner(backendState: String? = null) {
         val paused = BridgeHub.paused
         val modeLabel = if (BridgeHub.networkMode == "funnel") "Public Funnel" else "Tailnet Only"
         if (paused) {
@@ -416,11 +607,17 @@ class MainActivity : AppCompatActivity() {
             statusTitle.text = "Paused"
             statusSub.text = "Agent actions are blocked until you resume"
             pauseBtn.text = "Resume"
+        } else if (backendState == "NeedsLogin") {
+            statusBanner.background = roundRect(colAmberSurface, colAmberStroke, dp(14))
+            statusTitle.setTextColor(colAmberText)
+            statusTitle.text = "Tailscale login needed"
+            statusSub.text = "Tap Sign in to Tailscale below"
+            pauseBtn.text = "Pause"
         } else {
             statusBanner.background = roundRect(colGreenSurface, colGreenStroke, dp(14))
             statusTitle.setTextColor(colGreenText)
-            statusTitle.text = "Live · $modeLabel"
-            statusSub.text = "Loopback RPC 127.0.0.1:${BridgeService.RPC_PORT}"
+            statusTitle.text = if (backendState == "Running") "LIVE · $modeLabel" else "Starting · $modeLabel"
+            statusSub.text = "MCP server + Traffic Sandbox active"
             pauseBtn.text = "Pause"
         }
     }
@@ -447,6 +644,19 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun inlineButton(label: String, onClick: () -> Unit): Button {
+        return Button(this).apply {
+            text = label
+            isAllCaps = false
+            textSize = 12f
+            setTextColor(colBlue)
+            background = null
+            minHeight = dp(32)
+            minimumHeight = dp(32)
+            setOnClickListener { onClick() }
+        }
+    }
+
     private fun card(): LinearLayout {
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -465,6 +675,15 @@ class MainActivity : AppCompatActivity() {
             textSize = 15f
             setTypeface(null, Typeface.BOLD)
             setTextColor(colText)
+        }
+    }
+
+    private fun labelText(text: String): TextView {
+        return TextView(this).apply {
+            this.text = text
+            textSize = 12f
+            setTextColor(colDim)
+            setPadding(0, dp(12), 0, dp(4))
         }
     }
 
@@ -489,6 +708,9 @@ class MainActivity : AppCompatActivity() {
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     override fun onDestroy() {
+        polling = false
+        mainHandler.removeCallbacks(pollTask)
+        bgExec.shutdownNow()
         BridgeHub.onUserHandoff = null
         BridgeHub.engine = null
         webView.destroy()

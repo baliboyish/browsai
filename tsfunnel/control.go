@@ -14,6 +14,7 @@ type ControlServer struct {
 	Mode   string
 	OAuth  *OAuthServer
 	MCP    *MCPServer
+	TS     *TSRunner
 }
 
 func (c *ControlServer) Handler() http.Handler {
@@ -40,7 +41,7 @@ func (c *ControlServer) withSecret(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (c *ControlServer) handleStatus(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"mode":         c.Mode,
 		"paused":       c.MCP.IsPaused(),
 		"pairing_code": c.OAuth.PairingCode(),
@@ -48,7 +49,16 @@ func (c *ControlServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"policy_mode":  c.MCP.GetPolicy().Mode,
 		"blocklist":    c.MCP.GetPolicy().Blocklist,
 		"allowlist":    c.MCP.GetPolicy().Allowlist,
-	})
+	}
+	if c.TS != nil {
+		st := c.TS.Status()
+		resp["backend_state"] = st.BackendState
+		resp["auth_url"] = st.AuthURL
+		resp["dns_name"] = st.DNSName
+		resp["mcp_url"] = st.MCPURL
+		resp["ts_error"] = st.Error
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (c *ControlServer) handlePause(w http.ResponseWriter, r *http.Request) {

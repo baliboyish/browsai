@@ -67,8 +67,11 @@ class BridgeService : Service() {
             val pb = ProcessBuilder(bin.absolutePath)
                 .directory(filesDir)
                 .redirectErrorStream(true)
+            val stateDir = File(filesDir, "tsnet-state").apply { mkdirs() }
             pb.environment().apply {
                 put("BROWSAI_MODE", BridgeHub.networkMode)
+                put("BROWSAI_HOSTNAME", "browsai")
+                put("BROWSAI_STATE_DIR", stateDir.absolutePath)
                 put("BROWSAI_LISTEN_ADDR", "127.0.0.1:$MCP_PORT")
                 put("BROWSAI_RPC_ADDR", "http://127.0.0.1:$RPC_PORT")
                 put("BROWSAI_CONTROL_ADDR", "127.0.0.1:$CONTROL_PORT")
@@ -76,7 +79,7 @@ class BridgeService : Service() {
                 put("BROWSAI_CONTRACT_DIR", contractDir.absolutePath)
             }
             tsfunnelProcess = pb.start()
-            BridgeHub.serverStatus = "MCP server running on 127.0.0.1:$MCP_PORT"
+            BridgeHub.serverStatus = "Starting Tailscale (${BridgeHub.networkMode})…"
         } catch (e: Exception) {
             BridgeHub.serverStatus = "Failed to start server: ${e.message}"
         }
