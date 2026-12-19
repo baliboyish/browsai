@@ -10,6 +10,7 @@ import (
 )
 
 func main() {
+	setupAndroidNetworkEnv()
 	listenAddr := envOr("BROWSAI_LISTEN_ADDR", "127.0.0.1:8797")
 	controlAddr := envOr("BROWSAI_CONTROL_ADDR", "127.0.0.1:19788")
 	rpcAddr := os.Getenv("BROWSAI_RPC_ADDR")

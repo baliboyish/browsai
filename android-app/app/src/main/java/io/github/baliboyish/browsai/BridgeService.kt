@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
+import android.net.ConnectivityManager
 import android.os.Build
 import android.os.IBinder
 import java.io.File
@@ -69,10 +70,13 @@ class BridgeService : Service() {
                 .redirectErrorStream(true)
             val stateDir = File(filesDir, "tsnet-state").apply { mkdirs() }
             val tmpDir = File(cacheDir, "tmp").apply { mkdirs() }
+            val (dnsCsv, defaultIface) = readActiveNetworkInfo()
             pb.environment().apply {
                 put("HOME", filesDir.absolutePath)
                 put("TMPDIR", tmpDir.absolutePath)
                 put("XDG_STATE_HOME", stateDir.absolutePath)
+                put("ANDROID_DNS", dnsCsv)
+                put("ANDROID_DEFAULT_IFACE", defaultIface)
                 put("BROWSAI_MODE", BridgeHub.networkMode)
                 put("BROWSAI_HOSTNAME", "browsai")
                 put("BROWSAI_STATE_DIR", stateDir.absolutePath)
@@ -127,6 +131,19 @@ class BridgeService : Service() {
             }
         }
         return dir
+    }
+
+    private fun readActiveNetworkInfo(): Pair<String, String> {
+        return try {
+            val cm = getSystemService(ConnectivityManager::class.java) ?: return "" to "wlan0"
+            val net = cm.activeNetwork ?: return "" to "wlan0"
+            val lp = cm.getLinkProperties(net) ?: return "" to "wlan0"
+            val dns = lp.dnsServers.mapNotNull { it.hostAddress }.joinToString(",")
+            val iface = lp.interfaceName?.takeIf { it.isNotBlank() } ?: "wlan0"
+            dns to iface
+        } catch (_: Exception) {
+            "" to "wlan0"
+        }
     }
 
     private fun generateSecret(): String {
