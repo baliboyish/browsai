@@ -22,12 +22,14 @@ import android.text.Spannable
 import android.text.SpannableStringBuilder
 import android.text.style.ForegroundColorSpan
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
 import android.view.animation.OvershootInterpolator
+import android.view.inputmethod.EditorInfo
 import android.webkit.ConsoleMessage
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
@@ -1131,14 +1133,28 @@ class MainActivity : AppCompatActivity() {
         }
         omnibox.addView(shieldDot)
         urlInput = EditText(this).apply {
-            hint = "https://example.com"
+            hint = "Search or enter website"
             setHintTextColor(colMuted)
             setTextColor(colText)
             typeface = Typeface.MONOSPACE
             textSize = 12f
             isSingleLine = true
+            imeOptions = EditorInfo.IME_ACTION_GO
             setBackgroundColor(Color.TRANSPARENT)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnEditorActionListener { _, actionId, event ->
+                val enterPressed = event?.let {
+                    it.keyCode == KeyEvent.KEYCODE_ENTER && it.action == KeyEvent.ACTION_UP
+                } == true
+                if (actionId == EditorInfo.IME_ACTION_GO ||
+                    actionId == EditorInfo.IME_ACTION_DONE || enterPressed
+                ) {
+                    submitBrowserAddress()
+                    true
+                } else {
+                    false
+                }
+            }
         }
         omnibox.addView(urlInput)
         urlBar.addView(omnibox)
@@ -1147,10 +1163,7 @@ class MainActivity : AppCompatActivity() {
             isAllCaps = false
             setTextColor(Color.WHITE)
             background = roundRect(colGreen, colGreen, 12)
-            setOnClickListener {
-                val target = urlInput.text.toString().trim()
-                if (target.isNotEmpty()) engine.navigate(target)
-            }
+            setOnClickListener { submitBrowserAddress() }
         }
         urlBar.addView(goBtn)
         col.addView(urlBar)
@@ -1168,6 +1181,31 @@ class MainActivity : AppCompatActivity() {
         webFrame.addView(webView)
         col.addView(webFrame)
         return col
+    }
+
+    private fun submitBrowserAddress() {
+        val target = BrowserAddress.normalize(urlInput.text.toString())
+        if (target == null) {
+            urlInput.error = "Enter a website or search term"
+            return
+        }
+        urlInput.error = null
+
+        val outcome = engine.navigate(target)
+        if (outcome.outcome == "sent") {
+            urlInput.setText(target)
+            urlInput.setSelection(target.length)
+            return
+        }
+
+        val message = when (outcome.errorCode) {
+            "traffic.blocked_scheme" -> "Only HTTP and HTTPS websites are allowed."
+            "traffic.blocked_private_ip" -> "BrowsAI blocks local and private network addresses."
+            "traffic.blocked_domain" -> "This website is on the BrowsAI blocklist."
+            "traffic.not_in_allowlist" -> "This website is not on the BrowsAI allowlist."
+            else -> outcome.hint ?: "BrowsAI could not open this address."
+        }
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
     }
 
     private fun buildSettingsTab(): View {
