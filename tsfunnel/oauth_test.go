@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestOAuthPairingAndControlRevokeFlow(t *testing.T) {
@@ -249,5 +250,138 @@ func TestOAuthPersistenceAcrossRestart(t *testing.T) {
 	oauth3.SetStorePath(storePath)
 	if _, ok := oauth3.ValidateBearer("Bearer " + bearer); ok {
 		t.Fatal("revoked token must not survive restart")
+	}
+}
+
+func TestOAuthRefreshTokenFlow(t *testing.T) {
+	oauth := NewOAuthServer("")
+	mux := http.NewServeMux()
+	oauth.RegisterRoutes(mux)
+	pub := httptest.NewServer(mux)
+	defer pub.Close()
+
+	regResp, err := http.Post(pub.URL+"/register", "application/json", bytes.NewBufferString(`{"client_name":"Muse","redirect_uris":["http://127.0.0.1/cb"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reg map[string]any
+	_ = json.NewDecoder(regResp.Body).Decode(&reg)
+	regResp.Body.Close()
+	clientID := reg["client_id"].(string)
+
+	verifier := "test-verifier-0123456789abcdef0123456789abcdef"
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+	noRedirect := &http.Client{
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	authResp, err := noRedirect.PostForm(pub.URL+"/authorize", url.Values{
+		"client_id":             {clientID},
+		"redirect_uri":          {"http://127.0.0.1/cb"},
+		"state":                 {"xyz"},
+		"scope":                 {"browser:read browser:control"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"pairing_code":          {oauth.PairingCode()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	authResp.Body.Close()
+	loc, _ := url.Parse(authResp.Header.Get("Location"))
+	code := loc.Query().Get("code")
+	if code == "" {
+		t.Fatalf("missing auth code in redirect: %s", loc.String())
+	}
+
+	exchange := func(form url.Values) (map[string]any, int) {
+		resp, err := http.PostForm(pub.URL+"/token", form)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var body map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&body)
+		return body, resp.StatusCode
+	}
+
+	tok1, st := exchange(url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"client_id":     {clientID},
+		"redirect_uri":  {"http://127.0.0.1/cb"},
+		"code_verifier": {verifier},
+	})
+	if st != http.StatusOK {
+		t.Fatalf("expected 200 token exchange, got %d (%v)", st, tok1)
+	}
+	access1 := tok1["access_token"].(string)
+	refresh1 := tok1["refresh_token"].(string)
+	if access1 == "" || refresh1 == "" {
+		t.Fatalf("expected access+refresh tokens, got %v", tok1)
+	}
+
+	// Simulate access-token expiry (e.g. 30 days passing).
+	oauth.mu.Lock()
+	for k, tk := range oauth.tokens {
+		tk.ExpiresAt = time.Now().Add(-time.Hour)
+		oauth.tokens[k] = tk
+	}
+	oauth.mu.Unlock()
+	if _, ok := oauth.ValidateBearer("Bearer " + access1); ok {
+		t.Fatal("expired access token must not validate")
+	}
+
+	// Refresh grant mints a fresh pair without any pairing code.
+	tok2, st := exchange(url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {refresh1},
+		"client_id":     {clientID},
+	})
+	if st != http.StatusOK {
+		t.Fatalf("expected 200 refresh, got %d (%v)", st, tok2)
+	}
+	access2 := tok2["access_token"].(string)
+	refresh2 := tok2["refresh_token"].(string)
+	if access2 == access1 || refresh2 == refresh1 || refresh2 == "" {
+		t.Fatalf("expected rotated token pair, got %v", tok2)
+	}
+	if _, ok := oauth.ValidateBearer("Bearer " + access2); !ok {
+		t.Fatal("refreshed access token should validate")
+	}
+
+	// Replaying the rotated-out refresh token must fail.
+	_, st = exchange(url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {refresh1},
+		"client_id":     {clientID},
+	})
+	if st != http.StatusBadRequest {
+		t.Fatalf("expected 400 for replayed refresh token, got %d", st)
+	}
+
+	// The chain continues with the new refresh token...
+	tok3, st := exchange(url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {refresh2},
+		"client_id":     {clientID},
+	})
+	if st != http.StatusOK {
+		t.Fatalf("expected 200 second refresh, got %d (%v)", st, tok3)
+	}
+	refresh3 := tok3["refresh_token"].(string)
+
+	// ...until Revoke All cuts the whole chain.
+	oauth.RevokeAll()
+	_, st = exchange(url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {refresh3},
+		"client_id":     {clientID},
+	})
+	if st != http.StatusBadRequest {
+		t.Fatalf("expected 400 refresh after revoke-all, got %d", st)
 	}
 }

@@ -57,9 +57,20 @@ type persistedToken struct {
 }
 
 type persistedOAuth struct {
-	Clients []oauthClient    `json:"clients"`
-	Tokens  []persistedToken `json:"tokens"`
+	Clients       []oauthClient    `json:"clients"`
+	Tokens        []persistedToken `json:"tokens"`
+	RefreshTokens []persistedToken `json:"refresh_tokens,omitempty"`
 }
+
+// Token lifetimes. Access tokens are long-lived enough for a personal
+// paired device; refresh tokens rotate on every use (90-day window from
+// last refresh) so standards-compliant clients never need the 6-digit
+// pairing code again after the first pairing. Revoke All in the app cuts
+// both immediately.
+const (
+	accessTokenTTL  = 30 * 24 * time.Hour
+	refreshTokenTTL = 90 * 24 * time.Hour
+)
 
 func hashToken(raw string) string {
 	sum := sha256.Sum256([]byte(raw))
@@ -69,21 +80,23 @@ func hashToken(raw string) string {
 // OAuthServer implements lightweight OAuth 2.0 (RFC 7591 DCR + PKCE S256)
 // gated by the phone's 6-digit pairing code — matching DroidPod's pairing UX.
 type OAuthServer struct {
-	mu          sync.Mutex
-	baseURL     string
-	pairingCode string
-	clients     map[string]oauthClient
-	codes       map[string]authCode
-	tokens      map[string]accessToken // keyed by token hash
-	storePath   string                 // optional JSON persistence (clients + token hashes)
+	mu            sync.Mutex
+	baseURL       string
+	pairingCode   string
+	clients       map[string]oauthClient
+	codes         map[string]authCode
+	tokens        map[string]accessToken // keyed by token hash
+	refreshTokens map[string]accessToken // keyed by refresh-token hash
+	storePath     string                 // optional JSON persistence (clients + token hashes)
 }
 
 func NewOAuthServer(baseURL string) *OAuthServer {
 	s := &OAuthServer{
-		baseURL: strings.TrimRight(baseURL, "/"),
-		clients: make(map[string]oauthClient),
-		codes:   make(map[string]authCode),
-		tokens:  make(map[string]accessToken),
+		baseURL:       strings.TrimRight(baseURL, "/"),
+		clients:       make(map[string]oauthClient),
+		codes:         make(map[string]authCode),
+		tokens:        make(map[string]accessToken),
+		refreshTokens: make(map[string]accessToken),
 	}
 	s.RotatePairingCode()
 	return s
@@ -136,6 +149,19 @@ func (s *OAuthServer) loadLocked() {
 			ExpiresAt: exp,
 		}
 	}
+	for _, t := range data.RefreshTokens {
+		exp := time.Unix(t.ExpiresAt, 0)
+		if now.After(exp) {
+			continue
+		}
+		s.refreshTokens[t.Hash] = accessToken{
+			Token:     t.Hash,
+			ClientID:  t.ClientID,
+			Scope:     t.Scope,
+			IssuedAt:  time.Unix(t.IssuedAt, 0),
+			ExpiresAt: exp,
+		}
+	}
 }
 
 // saveLocked persists clients + token hashes. Caller must hold s.mu.
@@ -158,6 +184,16 @@ func (s *OAuthServer) saveLocked() {
 		})
 	}
 	sort.Slice(data.Tokens, func(i, j int) bool { return data.Tokens[i].Hash < data.Tokens[j].Hash })
+	for hash, t := range s.refreshTokens {
+		data.RefreshTokens = append(data.RefreshTokens, persistedToken{
+			Hash:      hash,
+			ClientID:  t.ClientID,
+			Scope:     t.Scope,
+			IssuedAt:  t.IssuedAt.Unix(),
+			ExpiresAt: t.ExpiresAt.Unix(),
+		})
+	}
+	sort.Slice(data.RefreshTokens, func(i, j int) bool { return data.RefreshTokens[i].Hash < data.RefreshTokens[j].Hash })
 	raw, err := json.MarshalIndent(data, "", "  ")
 	if err != nil {
 		log.Printf("oauth store marshal: %v", err)
@@ -231,6 +267,7 @@ func (s *OAuthServer) RevokeAll() int {
 	count := len(s.tokens)
 	s.codes = make(map[string]authCode)
 	s.tokens = make(map[string]accessToken)
+	s.refreshTokens = make(map[string]accessToken)
 	s.saveLocked()
 	return count
 }
@@ -296,7 +333,7 @@ func (s *OAuthServer) handleAuthServerMetadata(w http.ResponseWriter, r *http.Re
 		"registration_endpoint":                 base + "/register",
 		"revocation_endpoint":                   base + "/revoke",
 		"response_types_supported":              []string{"code"},
-		"grant_types_supported":                 []string{"authorization_code"},
+		"grant_types_supported":                 []string{"authorization_code", "refresh_token"},
 		"code_challenge_methods_supported":      []string{"S256"},
 		"token_endpoint_auth_methods_supported": []string{"none"},
 		"scopes_supported":                      []string{"browser:read", "browser:control"},
@@ -340,7 +377,7 @@ func (s *OAuthServer) handleRegister(w http.ResponseWriter, r *http.Request) {
 		"client_id":                  c.ClientID,
 		"client_name":                c.ClientName,
 		"redirect_uris":              c.RedirectURIs,
-		"grant_types":                []string{"authorization_code"},
+		"grant_types":                []string{"authorization_code", "refresh_token"},
 		"response_types":             []string{"code"},
 		"token_endpoint_auth_method": "none",
 	})
@@ -430,10 +467,50 @@ func (s *OAuthServer) handleToken(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request"})
 		return
 	}
-	if r.FormValue("grant_type") != "authorization_code" {
+	switch r.FormValue("grant_type") {
+	case "authorization_code":
+		s.handleAuthCodeGrant(w, r)
+	case "refresh_token":
+		s.handleRefreshGrant(w, r)
+	default:
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unsupported_grant_type"})
-		return
 	}
+}
+
+// issueTokenPairLocked mints a new access + refresh pair. Caller holds s.mu
+// and is responsible for saveLocked afterwards.
+func (s *OAuthServer) issueTokenPairLocked(clientID, scope string) (access, refresh string) {
+	now := time.Now()
+	access = "bai_" + randomHex(24)
+	refresh = "bref_" + randomHex(24)
+	s.tokens[hashToken(access)] = accessToken{
+		Token:     hashToken(access),
+		ClientID:  clientID,
+		Scope:     scope,
+		IssuedAt:  now,
+		ExpiresAt: now.Add(accessTokenTTL),
+	}
+	s.refreshTokens[hashToken(refresh)] = accessToken{
+		Token:     hashToken(refresh),
+		ClientID:  clientID,
+		Scope:     scope,
+		IssuedAt:  now,
+		ExpiresAt: now.Add(refreshTokenTTL),
+	}
+	return access, refresh
+}
+
+func writeTokenResponse(w http.ResponseWriter, access, refresh, scope string) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"access_token":  access,
+		"token_type":    "Bearer",
+		"expires_in":    int(accessTokenTTL.Seconds()),
+		"scope":         scope,
+		"refresh_token": refresh,
+	})
+}
+
+func (s *OAuthServer) handleAuthCodeGrant(w http.ResponseWriter, r *http.Request) {
 	codeVal := r.FormValue("code")
 	verifier := r.FormValue("code_verifier")
 	clientID := r.FormValue("client_id")
@@ -456,25 +533,29 @@ func (s *OAuthServer) handleToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tok := "bai_" + randomHex(24)
-	expiresIn := 24 * time.Hour
 	s.mu.Lock()
-	s.tokens[hashToken(tok)] = accessToken{
-		Token:     hashToken(tok),
-		ClientID:  ac.ClientID,
-		Scope:     ac.Scope,
-		IssuedAt:  time.Now(),
-		ExpiresAt: time.Now().Add(expiresIn),
-	}
+	access, refresh := s.issueTokenPairLocked(ac.ClientID, ac.Scope)
 	s.saveLocked()
 	s.mu.Unlock()
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"access_token": tok,
-		"token_type":   "Bearer",
-		"expires_in":   int(expiresIn.Seconds()),
-		"scope":        ac.Scope,
-	})
+	writeTokenResponse(w, access, refresh, ac.Scope)
+}
+
+func (s *OAuthServer) handleRefreshGrant(w http.ResponseWriter, r *http.Request) {
+	raw := strings.TrimSpace(r.FormValue("refresh_token"))
+	clientID := strings.TrimSpace(r.FormValue("client_id"))
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rt, ok := s.refreshTokens[hashToken(raw)]
+	if !ok || time.Now().After(rt.ExpiresAt) || (clientID != "" && rt.ClientID != clientID) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_grant"})
+		return
+	}
+	delete(s.refreshTokens, hashToken(raw)) // rotation: refresh tokens are single-use
+	access, refresh := s.issueTokenPairLocked(rt.ClientID, rt.Scope)
+	s.saveLocked()
+	writeTokenResponse(w, access, refresh, rt.Scope)
 }
 
 func (s *OAuthServer) handleRevoke(w http.ResponseWriter, r *http.Request) {
@@ -487,6 +568,7 @@ func (s *OAuthServer) handleRevoke(w http.ResponseWriter, r *http.Request) {
 	if tok != "" {
 		s.mu.Lock()
 		delete(s.tokens, hashToken(tok))
+		delete(s.refreshTokens, hashToken(tok))
 		s.saveLocked()
 		s.mu.Unlock()
 	}
