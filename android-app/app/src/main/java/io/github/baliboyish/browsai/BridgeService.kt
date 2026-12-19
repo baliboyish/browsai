@@ -9,11 +9,12 @@ import android.net.ConnectivityManager
 import android.os.Build
 import android.os.IBinder
 import java.io.File
+import java.net.Inet4Address
 import java.security.SecureRandom
 
 /**
  * Foreground service that generates a per-launch RPC secret, starts the sealed
- * LocalRpcServer on 127.0.0.1:18787, copies contract assets, and launches the
+ * LocalRpcServer on 127.0.0.1:19787, copies contract assets, and launches the
  * embedded Go MCP server (`libtsfunnel.so`) via ProcessBuilder.
  */
 class BridgeService : Service() {
@@ -25,6 +26,13 @@ class BridgeService : Service() {
         const val CONTROL_PORT = 19788
         const val MCP_PORT = 8797
     }
+
+    private data class ActiveNet(
+        val dnsCsv: String,
+        val iface: String,
+        val gateway: String,
+        val ifaceIp: String,
+    )
 
     private var rpcServer: LocalRpcServer? = null
     private var tsfunnelProcess: Process? = null
@@ -70,13 +78,15 @@ class BridgeService : Service() {
                 .redirectErrorStream(true)
             val stateDir = File(filesDir, "tsnet-state").apply { mkdirs() }
             val tmpDir = File(cacheDir, "tmp").apply { mkdirs() }
-            val (dnsCsv, defaultIface) = readActiveNetworkInfo()
+            val activeNet = readActiveNetworkInfo()
             pb.environment().apply {
                 put("HOME", filesDir.absolutePath)
                 put("TMPDIR", tmpDir.absolutePath)
                 put("XDG_STATE_HOME", stateDir.absolutePath)
-                put("ANDROID_DNS", dnsCsv)
-                put("ANDROID_DEFAULT_IFACE", defaultIface)
+                put("ANDROID_DNS", activeNet.dnsCsv)
+                put("ANDROID_DEFAULT_IFACE", activeNet.iface)
+                put("ANDROID_GATEWAY", activeNet.gateway)
+                put("ANDROID_IFACE_IP", activeNet.ifaceIp)
                 put("BROWSAI_MODE", BridgeHub.networkMode)
                 put("BROWSAI_HOSTNAME", "browsai")
                 put("BROWSAI_STATE_DIR", stateDir.absolutePath)
@@ -94,7 +104,7 @@ class BridgeService : Service() {
                     proc.inputStream.bufferedReader().useLines { lines ->
                         lines.forEach { line ->
                             if (line.isNotBlank()) {
-                                BridgeHub.lastServerLine = line.take(240)
+                                BridgeHub.recordServerLine(line)
                             }
                         }
                     }
@@ -133,16 +143,20 @@ class BridgeService : Service() {
         return dir
     }
 
-    private fun readActiveNetworkInfo(): Pair<String, String> {
+    private fun readActiveNetworkInfo(): ActiveNet {
         return try {
-            val cm = getSystemService(ConnectivityManager::class.java) ?: return "" to "wlan0"
-            val net = cm.activeNetwork ?: return "" to "wlan0"
-            val lp = cm.getLinkProperties(net) ?: return "" to "wlan0"
+            val cm = getSystemService(ConnectivityManager::class.java)
+                ?: return ActiveNet("", "wlan0", "", "")
+            val net = cm.activeNetwork ?: return ActiveNet("", "wlan0", "", "")
+            val lp = cm.getLinkProperties(net) ?: return ActiveNet("", "wlan0", "", "")
             val dns = lp.dnsServers.mapNotNull { it.hostAddress }.joinToString(",")
             val iface = lp.interfaceName?.takeIf { it.isNotBlank() } ?: "wlan0"
-            dns to iface
+            val gateway = lp.routes.firstOrNull { it.isDefaultRoute }?.gateway?.hostAddress.orEmpty()
+            val ifaceIp = lp.linkAddresses.firstOrNull { it.address is Inet4Address }?.address?.hostAddress
+                ?: lp.linkAddresses.firstOrNull()?.address?.hostAddress.orEmpty()
+            ActiveNet(dns, iface, gateway, ifaceIp)
         } catch (_: Exception) {
-            "" to "wlan0"
+            ActiveNet("", "wlan0", "", "")
         }
     }
 

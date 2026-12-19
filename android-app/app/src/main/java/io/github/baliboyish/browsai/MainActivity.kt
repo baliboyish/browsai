@@ -31,7 +31,7 @@ import java.util.concurrent.Executors
 /**
  * BrowsAI main shell with Home | Browser | Settings tabs styled with
  * DroidPod's dark utility palette (#141619 ground, #1C2026 cards, #1F7A31 green).
- * Polls the embedded Go control plane (127.0.0.1:18788) for live Tailscale
+ * Polls the embedded Go control plane (127.0.0.1:19788) for live Tailscale
  * login URL, HTTPS MCP URL, 6-digit pairing code, and active client count.
  */
 class MainActivity : AppCompatActivity() {
@@ -79,6 +79,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var clientsText: TextView
     private var currentAuthUrl: String = ""
     private var currentMcpUrl: String = ""
+    private var currentTlsReady = false
+    private var currentTlsError = ""
+    private lateinit var bridgeLogText: TextView
 
     private lateinit var handoffBanner: LinearLayout
     private lateinit var handoffText: TextView
@@ -209,23 +212,44 @@ class MainActivity : AppCompatActivity() {
         val mcpUrl = st.optString("mcp_url", "")
         val pairing = st.optString("pairing_code", "------")
         val tsError = st.optString("ts_error", "")
+        val tlsReady = st.optBoolean("tls_ready", false)
+        val tlsError = st.optString("funnel_tls_error", "")
         val paused = st.optBoolean("paused", BridgeHub.paused)
         val clients = st.optJSONArray("clients")?.length() ?: 0
 
         BridgeHub.paused = paused
         currentAuthUrl = authUrl
         currentMcpUrl = mcpUrl
+        currentTlsReady = tlsReady
+        currentTlsError = tlsError
 
         pairingCodeText.text = pairing
         clientsText.text = if (clients == 1) "1 paired agent" else "$clients paired agents"
         mcpUrlText.text = when {
-            mcpUrl.isNotEmpty() -> mcpUrl
+            mcpUrl.isNotEmpty() -> buildString {
+                append(mcpUrl)
+                if (!tlsReady) {
+                    append("\n")
+                    val reason = tsError.ifEmpty { tlsError }
+                    append(
+                        if (reason.isNotEmpty()) "TLS not ready: $reason"
+                        else "Funnel TLS cert not ready yet",
+                    )
+                }
+            }
             tsError.isNotEmpty() -> "Error: $tsError"
             backendState == "NeedsLogin" -> "Sign in to Tailscale to get your HTTPS MCP URL"
             else -> "Waiting for Tailscale ($backendState)…"
         }
         tsAuthBtn.visibility = if (authUrl.isNotEmpty()) View.VISIBLE else View.GONE
         updateStatusBanner(backendState)
+        refreshBridgeLog()
+    }
+
+    private fun refreshBridgeLog() {
+        if (!::bridgeLogText.isInitialized) return
+        val lines = BridgeHub.serverLogLines()
+        bridgeLogText.text = if (lines.isEmpty()) "(no log lines yet)" else lines.joinToString("\n")
     }
 
     private fun buildTopBar(): View {
@@ -594,6 +618,33 @@ class MainActivity : AppCompatActivity() {
         }
         col.addView(blockCard)
 
+        val logCard = card().apply {
+            addView(sectionHeading("Bridge log (tsnet)"))
+            addView(bodyText("Last lines from the embedded Go server — check here for Funnel/TLS cert errors."))
+            bridgeLogText = TextView(this@MainActivity).apply {
+                textSize = 10f
+                typeface = Typeface.MONOSPACE
+                setTextColor(colDim)
+                setTextIsSelectable(true)
+                setPadding(0, dp(8), 0, 0)
+                text = "(no log lines yet)"
+            }
+            addView(bridgeLogText)
+            val refreshLogBtn = Button(this@MainActivity).apply {
+                text = "Refresh log"
+                isAllCaps = false
+                setTextColor(Color.WHITE)
+                background = roundRect(colGreen, colGreen, dp(10))
+                setOnClickListener { refreshBridgeLog() }
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(10) }
+            }
+            addView(refreshLogBtn)
+        }
+        col.addView(logCard)
+
         scroll.addView(col)
         return scroll
     }
@@ -622,6 +673,12 @@ class MainActivity : AppCompatActivity() {
             statusTitle.setTextColor(colAmberText)
             statusTitle.text = "Tailscale login needed"
             statusSub.text = "Tap Sign in to Tailscale below"
+            pauseBtn.text = "Pause"
+        } else if (backendState == "Running" && !currentTlsReady) {
+            statusBanner.background = roundRect(colAmberSurface, colAmberStroke, dp(14))
+            statusTitle.setTextColor(colAmberText)
+            statusTitle.text = "Running · TLS not ready"
+            statusSub.text = currentTlsError.ifEmpty { "Waiting for Funnel TLS certificate…" }.take(80)
             pauseBtn.text = "Pause"
         } else {
             statusBanner.background = roundRect(colGreenSurface, colGreenStroke, dp(14))

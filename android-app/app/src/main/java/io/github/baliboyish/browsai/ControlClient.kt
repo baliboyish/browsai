@@ -6,7 +6,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * HTTP client for the sealed local Go control plane (127.0.0.1:18788).
+ * HTTP client for the sealed local Go control plane (127.0.0.1:19788).
  */
 object ControlClient {
     private const val BASE = "http://127.0.0.1:${BridgeService.CONTROL_PORT}"
