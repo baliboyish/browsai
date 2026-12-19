@@ -11,8 +11,8 @@ android {
         applicationId = "io.github.baliboyish.browsai"
         minSdk = 28
         targetSdk = 35
-        versionCode = 12
-        versionName = "0.3.5"
+        versionCode = 13
+        versionName = "0.3.6"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -44,4 +44,5 @@ dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("androidx.webkit:webkit:1.12.1")
+    testImplementation("junit:junit:4.13.2")
 }
