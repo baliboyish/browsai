@@ -33,9 +33,14 @@ object ControlClient {
         )
     }
 
+    @Volatile var lastError: String = ""
+
     private fun request(method: String, path: String, body: String?): JSONObject? {
         val secret = BridgeHub.launchSecret
-        if (secret.isEmpty()) return null
+        if (secret.isEmpty()) {
+            lastError = "BridgeService secret not ready yet"
+            return null
+        }
         return try {
             val conn = (URL("$BASE$path").openConnection() as HttpURLConnection).apply {
                 requestMethod = method
@@ -54,8 +59,15 @@ object ControlClient {
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val text = stream?.bufferedReader()?.use { it.readText() } ?: "{}"
             conn.disconnect()
-            if (code in 200..299) JSONObject(text) else null
-        } catch (_: Exception) {
+            if (code in 200..299) {
+                lastError = ""
+                JSONObject(text)
+            } else {
+                lastError = "HTTP $code from control plane"
+                null
+            }
+        } catch (e: Exception) {
+            lastError = e.message ?: e.javaClass.simpleName
             null
         }
     }

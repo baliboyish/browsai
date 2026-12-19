@@ -21,6 +21,7 @@ object BridgeHub {
     @Volatile var trafficGuard: TrafficGuard? = null
     @Volatile var launchSecret: String = ""
     @Volatile var serverStatus: String = "Starting…"
+    @Volatile var lastServerLine: String = ""
     @Volatile var paused: Boolean = false
     @Volatile var networkMode: String = "funnel" // "funnel" | "tailnet"
     @Volatile var pendingUserReason: String? = null

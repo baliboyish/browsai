@@ -68,7 +68,11 @@ class BridgeService : Service() {
                 .directory(filesDir)
                 .redirectErrorStream(true)
             val stateDir = File(filesDir, "tsnet-state").apply { mkdirs() }
+            val tmpDir = File(cacheDir, "tmp").apply { mkdirs() }
             pb.environment().apply {
+                put("HOME", filesDir.absolutePath)
+                put("TMPDIR", tmpDir.absolutePath)
+                put("XDG_STATE_HOME", stateDir.absolutePath)
                 put("BROWSAI_MODE", BridgeHub.networkMode)
                 put("BROWSAI_HOSTNAME", "browsai")
                 put("BROWSAI_STATE_DIR", stateDir.absolutePath)
@@ -78,10 +82,35 @@ class BridgeService : Service() {
                 put("BROWSAI_SECRET", secret)
                 put("BROWSAI_CONTRACT_DIR", contractDir.absolutePath)
             }
-            tsfunnelProcess = pb.start()
+            val proc = pb.start()
+            tsfunnelProcess = proc
             BridgeHub.serverStatus = "Starting Tailscale (${BridgeHub.networkMode})…"
+            Thread({
+                try {
+                    proc.inputStream.bufferedReader().useLines { lines ->
+                        lines.forEach { line ->
+                            if (line.isNotBlank()) {
+                                BridgeHub.lastServerLine = line.take(240)
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+                val code = try {
+                    proc.waitFor()
+                } catch (_: Exception) {
+                    -1
+                }
+                if (tsfunnelProcess === proc) {
+                    BridgeHub.serverStatus = "Server exited (code $code)"
+                }
+            }, "tsfunnel-log").apply {
+                isDaemon = true
+                start()
+            }
         } catch (e: Exception) {
             BridgeHub.serverStatus = "Failed to start server: ${e.message}"
+            BridgeHub.lastServerLine = e.message ?: "exec failed"
         }
     }
 

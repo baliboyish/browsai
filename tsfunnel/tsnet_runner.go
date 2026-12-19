@@ -86,7 +86,9 @@ func (r *TSRunner) Start(ctx context.Context, handler http.Handler, oauth *OAuth
 	srv := &tsnet.Server{
 		Hostname: r.hostname,
 		Dir:      r.stateDir,
-		Logf:     func(format string, args ...any) {},
+		Logf: func(format string, args ...any) {
+			log.Printf("tsnet: "+format, args...)
+		},
 	}
 	r.server = srv
 

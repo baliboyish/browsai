@@ -93,7 +93,17 @@ class MainActivity : AppCompatActivity() {
             bgExec.execute {
                 val st = ControlClient.status()
                 mainHandler.post {
-                    if (st != null) applyControlStatus(st)
+                    if (st != null) {
+                        applyControlStatus(st)
+                    } else {
+                        val err = ControlClient.lastError.ifEmpty { BridgeHub.serverStatus }
+                        val logLine = BridgeHub.lastServerLine
+                        mcpUrlText.text = buildString {
+                            append("Bridge: ").append(err)
+                            if (logLine.isNotEmpty()) append("\n").append(logLine)
+                        }
+                        statusSub.text = err.take(80)
+                    }
                 }
             }
             mainHandler.postDelayed(this, 2000)
