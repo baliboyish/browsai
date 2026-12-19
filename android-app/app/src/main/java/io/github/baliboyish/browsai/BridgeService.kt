@@ -20,9 +20,9 @@ class BridgeService : Service() {
     companion object {
         const val CHANNEL_ID = "browsai_bridge"
         const val NOTIFICATION_ID = 1001
-        const val RPC_PORT = 18787
-        const val CONTROL_PORT = 18788
-        const val MCP_PORT = 8787
+        const val RPC_PORT = 19787
+        const val CONTROL_PORT = 19788
+        const val MCP_PORT = 8797
     }
 
     private var rpcServer: LocalRpcServer? = null

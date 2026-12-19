@@ -10,8 +10,8 @@ import (
 )
 
 func main() {
-	listenAddr := envOr("BROWSAI_LISTEN_ADDR", "127.0.0.1:8787")
-	controlAddr := envOr("BROWSAI_CONTROL_ADDR", "127.0.0.1:18788")
+	listenAddr := envOr("BROWSAI_LISTEN_ADDR", "127.0.0.1:8797")
+	controlAddr := envOr("BROWSAI_CONTROL_ADDR", "127.0.0.1:19788")
 	rpcAddr := os.Getenv("BROWSAI_RPC_ADDR")
 	rpcSecret := os.Getenv("BROWSAI_SECRET")
 	contractDir := envOr("BROWSAI_CONTRACT_DIR", "../contract")
