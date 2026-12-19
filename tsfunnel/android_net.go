@@ -5,58 +5,13 @@ import (
 	"crypto/x509"
 	"log"
 	"net"
-	"net/http"
 	"os"
 	"runtime"
 	"strings"
 	"time"
 
-	"tailscale.com/ipn/localapi"
 	"tailscale.com/net/netmon"
 )
-
-func init() {
-	// Tailscale omits ipn/localapi/cert.go on GOOS=android; register the ACME cert
-	// handler so tsnet.ListenFunnel / ListenTLS can provision Let's Encrypt certs.
-	if runtime.GOOS != "android" {
-		return
-	}
-	localapi.Register("cert/", func(h *localapi.Handler, w http.ResponseWriter, r *http.Request) {
-		if !h.PermitWrite && !h.PermitCert {
-			http.Error(w, "cert access denied", http.StatusForbidden)
-			return
-		}
-		domain, ok := strings.CutPrefix(r.URL.Path, "/localapi/v0/cert/")
-		if !ok || domain == "" {
-			http.Error(w, "invalid cert domain", http.StatusBadRequest)
-			return
-		}
-		var minValidity time.Duration
-		if s := r.URL.Query().Get("min_validity"); s != "" {
-			if d, err := time.ParseDuration(s); err == nil {
-				minValidity = d
-			}
-		}
-		pair, err := h.LocalBackend().GetCertPEMWithValidity(r.Context(), domain, minValidity)
-		if err != nil {
-			log.Printf("tsnet ACME cert(%s) error: %v", domain, err)
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Content-Type", "text/plain")
-		switch r.URL.Query().Get("type") {
-		case "", "crt", "cert":
-			_, _ = w.Write(pair.CertPEM)
-		case "key":
-			_, _ = w.Write(pair.KeyPEM)
-		case "pair":
-			_, _ = w.Write(pair.KeyPEM)
-			_, _ = w.Write(pair.CertPEM)
-		default:
-			http.Error(w, "invalid type", http.StatusBadRequest)
-		}
-	})
-}
 
 // setupAndroidNetworkEnv fixes three Android API 30+ GOOS=android issues:
 //  1. Missing /etc/resolv.conf → pure-Go DNS resolver using ANDROID_DNS + public fallback.
