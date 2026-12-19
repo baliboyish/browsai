@@ -1,56 +1,88 @@
 package io.github.baliboyish.browsai
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.ClipDrawable
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.text.Spannable
+import android.text.SpannableStringBuilder
+import android.text.style.ForegroundColorSpan
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.LinearInterpolator
+import android.view.animation.OvershootInterpolator
 import android.webkit.ConsoleMessage
 import android.webkit.WebChromeClient
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import java.util.concurrent.Executors
 
 /**
- * BrowsAI main shell with Home | Browser | Settings tabs styled with
- * DroidPod's dark utility palette (#141619 ground, #1C2026 cards, #1F7A31 green).
+ * BrowsAI main shell — Obsidian & Signal redesign.
+ *
+ * Slim top bar (title + version + live pill) with proper status-bar insets,
+ * Home | Browser | Settings content, and a floating bottom pill dock.
  * Polls the embedded Go control plane (127.0.0.1:19788) for live Tailscale
  * login URL, HTTPS MCP URL, 6-digit pairing code, and active client count.
+ * UI only: all bridge/OAuth/sandbox logic lives in the Go server and the
+ * TrafficGuard/WebViewEngine classes.
  */
 class MainActivity : AppCompatActivity() {
 
-    private val colBg = Color.parseColor("#141619")
-    private val colSurface = Color.parseColor("#1C2026")
-    private val colSurfaceAlt = Color.parseColor("#1E2227")
-    private val colStroke = Color.parseColor("#2A3038")
-    private val colText = Color.parseColor("#F1F3F5")
-    private val colDim = Color.parseColor("#9AA4B0")
-    private val colGreen = Color.parseColor("#1F7A31")
-    private val colGreenSurface = Color.parseColor("#16281E")
-    private val colGreenStroke = Color.parseColor("#274835")
-    private val colGreenText = Color.parseColor("#56D364")
-    private val colAmberSurface = Color.parseColor("#292014")
-    private val colAmberStroke = Color.parseColor("#543D1D")
-    private val colAmberText = Color.parseColor("#F0B072")
-    private val colBlue = Color.parseColor("#6CB6FF")
-    private val colRed = Color.parseColor("#F87171")
+    // Obsidian & Signal tokens (mock: browsai-redesign-mockup.html)
+    private val colBg = Color.parseColor("#0B0E12")
+    private val colBgElev = Color.parseColor("#12171E")
+    private val colSurface = Color.parseColor("#151A21")
+    private val colSurfaceAlt = Color.parseColor("#1C232D")
+    private val colStroke = Color.parseColor("#232B36")
+    private val colStrokeStrong = Color.parseColor("#39434F")
+    private val colText = Color.parseColor("#F2F5F8")
+    private val colDim = Color.parseColor("#9BA6B2")
+    private val colMuted = Color.parseColor("#667280")
+    private val colGreen = Color.parseColor("#22C55E")
+    private val colGreenText = Color.parseColor("#4ADE80")
+    private val colGreenSurface = Color.parseColor("#12251A")
+    private val colGreenStroke = Color.parseColor("#27603C")
+    private val colAmber = Color.parseColor("#F59E0B")
+    private val colAmberSurface = Color.parseColor("#2A2111")
+    private val colAmberStroke = Color.parseColor("#6B4E18")
+    private val colAmberText = Color.parseColor("#F5B544")
+    private val colCyan = Color.parseColor("#38BDF8")
+    private val colRed = Color.parseColor("#F43F5E")
+    private val colDangerSurface = Color.parseColor("#2A1219")
+    private val colDangerStroke = Color.parseColor("#6E2434")
+    private val colLogBg = Color.parseColor("#080A0D")
+    private val colDockBg = Color.parseColor("#10141A")
+    private val colTileBg = Color.parseColor("#1A212B")
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val bgExec = Executors.newSingleThreadExecutor()
@@ -64,31 +96,58 @@ class MainActivity : AppCompatActivity() {
     private lateinit var browserView: View
     private lateinit var settingsView: View
 
-    private lateinit var tabHome: Button
-    private lateinit var tabBrowser: Button
-    private lateinit var tabSettings: Button
-
     private lateinit var statusBanner: LinearLayout
     private lateinit var statusTitle: TextView
     private lateinit var statusSub: TextView
     private lateinit var pauseBtn: Button
 
+    private lateinit var pillContainer: LinearLayout
+    private lateinit var pillDot: View
+    private lateinit var pillHalo: View
+    private lateinit var pillText: TextView
+    private var breathAnimator: ValueAnimator? = null
+
     private lateinit var tsAuthBtn: Button
-    private lateinit var pairingCodeText: TextView
     private lateinit var mcpUrlText: TextView
     private lateinit var clientsText: TextView
-    private var currentAuthUrl: String = ""
-    private var currentMcpUrl: String = ""
-    private var currentTlsReady = false
-    private var currentTlsError = ""
-    private lateinit var bridgeLogText: TextView
+    private lateinit var tlsBadge: TextView
+    private val pairingTiles = mutableListOf<TextView>()
+    private var cachedPairingCode: String = "------"
+    private var pairingVisible = false
+    private lateinit var hideShowBtn: Button
+    private val hidePairingRunnable = Runnable {
+        pairingVisible = false
+        renderPairing(false)
+    }
 
     private lateinit var handoffBanner: LinearLayout
     private lateinit var handoffText: TextView
     private lateinit var urlInput: EditText
-    private lateinit var blocklistInput: EditText
+    private lateinit var bridgeLogText: TextView
+    private lateinit var refreshLogIcon: TextView
+
+    // Bottom dock
+    private lateinit var dockIndicator: View
+    private val dockTabParts = mutableListOf<Pair<ImageView, TextView>>()
+    private var dockSegWidth: Int = 0
+    private var dockLayoutParams: FrameLayout.LayoutParams? = null
+    private var currentTab = 0
+
+    // Settings rocker + blocklist chips
+    private lateinit var rockerThumb: View
     private lateinit var modeFunnelBtn: Button
     private lateinit var modeTailnetBtn: Button
+    private lateinit var modeHintText: TextView
+    private var rockerSegWidth: Int = 0
+    private lateinit var chipInput: EditText
+    private lateinit var chipsContainer: LinearLayout
+    private lateinit var blockCountChip: TextView
+    private val chipDomains = linkedSetOf<String>()
+
+    private var currentAuthUrl: String = ""
+    private var currentMcpUrl: String = ""
+    private var currentTlsReady = false
+    private var currentTlsError = ""
 
     private val pollTask = object : Runnable {
         override fun run() {
@@ -120,8 +179,7 @@ class MainActivity : AppCompatActivity() {
         webView = WebView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                0,
-                1f,
+                ViewGroup.LayoutParams.MATCH_PARENT,
             )
             webViewClient = trafficGuard
             webChromeClient = object : WebChromeClient() {
@@ -146,33 +204,61 @@ class MainActivity : AppCompatActivity() {
         BridgeHub.onUserHandoff = { reason ->
             runOnUiThread {
                 handoffText.text = reason ?: "Agent paused for manual action."
-                handoffBanner.visibility = View.VISIBLE
                 showTab(1)
+                showHandoffBanner()
                 updateStatusBanner()
             }
         }
 
-        val root = LinearLayout(this).apply {
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+
+        val contentCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(colBg)
-            layoutParams = ViewGroup.LayoutParams(
+            layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
             )
         }
-
-        root.addView(buildTopBar())
+        contentCol.addView(buildTopBar())
         homeView = buildHomeTab()
         browserView = buildBrowserTab()
         settingsView = buildSettingsTab()
-        root.addView(homeView)
-        root.addView(browserView)
-        root.addView(settingsView)
+        contentCol.addView(homeView)
+        contentCol.addView(browserView)
+        contentCol.addView(settingsView)
+
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(colBg)
+            addView(contentCol)
+            val dockParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                gravity = Gravity.BOTTOM
+                setMargins(dp(18), 0, dp(18), dp(14))
+            }
+            dockLayoutParams = dockParams
+            addView(buildBottomDock(), dockParams)
+        }
+
+        // Edge-to-edge (forced on targetSdk 35): pad content below the
+        // status bar and lift the dock above the navigation bar, instead
+        // of drawing the top bar underneath the clock/icons.
+        ViewCompat.setOnApplyWindowInsetsListener(contentCol) { v, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            v.setPadding(0, bars.top, 0, 0)
+            dockLayoutParams?.bottomMargin = bars.bottom + dp(14)
+            insets
+        }
+
         setContentView(root)
 
         showTab(0)
         updateStatusBanner()
-        updateModeButtons()
+        updateModeButtons(false)
         startBridgeService()
 
         if (savedInstanceState == null) {
@@ -189,6 +275,7 @@ class MainActivity : AppCompatActivity() {
     override fun onStop() {
         polling = false
         mainHandler.removeCallbacks(pollTask)
+        mainHandler.removeCallbacks(hidePairingRunnable)
         super.onStop()
     }
 
@@ -223,7 +310,9 @@ class MainActivity : AppCompatActivity() {
         currentTlsReady = tlsReady
         currentTlsError = tlsError
 
-        pairingCodeText.text = pairing
+        val prevCode = cachedPairingCode
+        cachedPairingCode = pairing
+        renderPairing(pairingVisible && pairing != prevCode)
         clientsText.text = if (clients == 1) "1 paired agent" else "$clients paired agents"
         mcpUrlText.text = when {
             mcpUrl.isNotEmpty() -> buildString {
@@ -242,44 +331,289 @@ class MainActivity : AppCompatActivity() {
             else -> "Waiting for Tailscale ($backendState)…"
         }
         tsAuthBtn.visibility = if (authUrl.isNotEmpty()) View.VISIBLE else View.GONE
+        updateTlsBadge(backendState, tlsReady, tlsError)
         updateStatusBanner(backendState)
         refreshBridgeLog()
     }
 
+    private fun updateTlsBadge(backendState: String, tlsReady: Boolean, tlsError: String) {
+        when {
+            tlsReady -> {
+                tlsBadge.visibility = View.VISIBLE
+                tlsBadge.text = "TLS OK"
+                tlsBadge.setTextColor(colGreenText)
+                tlsBadge.background = roundRect(colGreenSurface, colGreenStroke, 999)
+            }
+            tlsError.isNotEmpty() -> {
+                tlsBadge.visibility = View.VISIBLE
+                tlsBadge.text = "TLS ERROR"
+                tlsBadge.setTextColor(colRed)
+                tlsBadge.background = roundRect(colDangerSurface, colDangerStroke, 999)
+            }
+            backendState == "Running" -> {
+                tlsBadge.visibility = View.VISIBLE
+                tlsBadge.text = "TLS …"
+                tlsBadge.setTextColor(colAmberText)
+                tlsBadge.background = roundRect(colAmberSurface, colAmberStroke, 999)
+            }
+            else -> tlsBadge.visibility = View.GONE
+        }
+    }
+
+    private fun renderPairing(animate: Boolean) {
+        pairingTiles.forEachIndexed { i, tv ->
+            tv.text = if (pairingVisible) (cachedPairingCode.getOrNull(i)?.toString() ?: "•") else "•"
+        }
+        if (::hideShowBtn.isInitialized) {
+            hideShowBtn.text = if (pairingVisible) "Hide" else "Show"
+        }
+        if (animate && pairingVisible) {
+            pairingTiles.forEachIndexed { i, tv ->
+                tv.translationY = dp(39).toFloat()
+                tv.alpha = 0f
+                tv.animate()
+                    .translationY(0f).alpha(1f)
+                    .setStartDelay((i * 45).toLong())
+                    .setDuration(300)
+                    .setInterpolator(DecelerateInterpolator())
+                    .start()
+            }
+        }
+    }
+
     private fun refreshBridgeLog() {
         if (!::bridgeLogText.isInitialized) return
-        val lines = BridgeHub.serverLogLines()
-        bridgeLogText.text = if (lines.isEmpty()) "(no log lines yet)" else lines.joinToString("\n")
+        val lines = BridgeHub.serverLogLines().takeLast(40)
+        bridgeLogText.text = if (lines.isEmpty()) "(no log lines yet)" else coloredLog(lines)
+    }
+
+    private fun coloredLog(lines: List<String>): SpannableStringBuilder {
+        val sb = SpannableStringBuilder()
+        for (line in lines) {
+            val lower = line.lowercase()
+            val color = when {
+                lower.contains("error") || lower.contains("exception") || lower.contains("fail") ||
+                    lower.contains("blocked") || lower.contains("403") || lower.contains("404") ||
+                    lower.contains("denied") -> colRed
+                lower.contains("warn") || lower.contains("not ready") ||
+                    lower.contains("waiting") || lower.contains("starting") -> colAmberText
+                lower.contains("running") || lower.contains("listening") ||
+                    lower.contains("valid") || lower.contains("ok") -> colGreenText
+                lower.contains("[rpc]") || lower.contains("[ctl]") ||
+                    lower.contains("tsnet") || lower.contains("tls") || lower.contains("cert") -> colCyan
+                else -> colDim
+            }
+            val start = sb.length
+            sb.append(line).append("\n")
+            sb.setSpan(ForegroundColorSpan(color), start, start + line.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        return sb
     }
 
     private fun buildTopBar(): View {
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(10))
+            setPadding(dp(16), dp(10), dp(16), dp(8))
         }
         val title = TextView(this).apply {
             text = "BrowsAI"
-            textSize = 20f
+            textSize = 21f
             setTextColor(colText)
             setTypeface(null, Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            letterSpacing = -0.03f
         }
         bar.addView(title)
 
-        val tabs = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            background = roundRect(colSurfaceAlt, colStroke, dp(10))
-            setPadding(dp(2), dp(2), dp(2), dp(2))
+        val version = try {
+            packageManager.getPackageInfo(packageName, 0).versionName
+        } catch (_: Exception) {
+            "0.3.5"
         }
-        tabHome = tabButton("Home") { showTab(0) }
-        tabBrowser = tabButton("Browser") { showTab(1) }
-        tabSettings = tabButton("Settings") { showTab(2) }
-        tabs.addView(tabHome)
-        tabs.addView(tabBrowser)
-        tabs.addView(tabSettings)
-        bar.addView(tabs)
+        val versionChip = TextView(this).apply {
+            text = "v$version"
+            textSize = 10f
+            typeface = Typeface.MONOSPACE
+            setTextColor(colMuted)
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+            background = roundRect(colTileBg, colStroke, 6)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { leftMargin = dp(8) }
+        }
+        bar.addView(versionChip)
+
+        val spacer = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        }
+        bar.addView(spacer)
+
+        pillContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            background = roundRect(colGreenSurface, colGreenStroke, 999)
+        }
+        val orbBox = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(14), dp(14)).apply { rightMargin = dp(6) }
+        }
+        pillHalo = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setStroke(dp(1), colGreenText)
+                setColor(Color.TRANSPARENT)
+            }
+            alpha = 0f
+            layoutParams = FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER)
+        }
+        pillDot = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(colGreenText)
+            }
+            layoutParams = FrameLayout.LayoutParams(dp(8), dp(8), Gravity.CENTER)
+        }
+        orbBox.addView(pillHalo)
+        orbBox.addView(pillDot)
+        pillContainer.addView(orbBox)
+        pillText = TextView(this).apply {
+            text = "STARTING"
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(colGreenText)
+        }
+        pillContainer.addView(pillText)
+        bar.addView(pillContainer)
         return bar
+    }
+
+    private fun setBreathActive(active: Boolean) {
+        if (active) {
+            if (breathAnimator == null) {
+                breathAnimator = ValueAnimator.ofFloat(0.7f, 1.9f).apply {
+                    duration = 2200
+                    repeatCount = ValueAnimator.INFINITE
+                    repeatMode = ValueAnimator.RESTART
+                    interpolator = DecelerateInterpolator()
+                    addUpdateListener { a ->
+                        val v = a.animatedValue as Float
+                        pillHalo.scaleX = v
+                        pillHalo.scaleY = v
+                        pillHalo.alpha = (0.7f * (1f - (v - 0.7f) / 1.2f)).coerceIn(0f, 0.7f)
+                    }
+                }
+            }
+            if (breathAnimator?.isRunning != true) breathAnimator?.start()
+        } else {
+            breathAnimator?.cancel()
+            if (::pillHalo.isInitialized) {
+                pillHalo.alpha = 0f
+                pillHalo.scaleX = 1f
+                pillHalo.scaleY = 1f
+            }
+        }
+    }
+
+    private fun updateTopPill(state: String, live: Boolean) {
+        pillText.text = state
+        if (live) {
+            pillContainer.background = roundRect(colGreenSurface, colGreenStroke, 999)
+            pillText.setTextColor(colGreenText)
+            (pillDot.background as? GradientDrawable)?.setColor(colGreenText)
+            (pillHalo.background as? GradientDrawable)?.setStroke(dp(1), colGreenText)
+            setBreathActive(true)
+        } else {
+            pillContainer.background = roundRect(colAmberSurface, colAmberStroke, 999)
+            pillText.setTextColor(colAmberText)
+            (pillDot.background as? GradientDrawable)?.setColor(colAmber)
+            (pillHalo.background as? GradientDrawable)?.setStroke(dp(1), colAmber)
+            setBreathActive(false)
+        }
+    }
+
+    private fun buildBottomDock(): View {
+        val dock = FrameLayout(this).apply {
+            background = roundRect(colDockBg, colStrokeStrong, 999)
+            elevation = dp(16).toFloat()
+            setPadding(dp(5), dp(5), dp(5), dp(5))
+        }
+        dockIndicator = View(this).apply {
+            background = roundRect(colGreenSurface, colGreenStroke, 999)
+            // Explicit height: MATCH_PARENT in a WRAP_CONTENT parent would
+            // inflate the dock to full screen height.
+            layoutParams = FrameLayout.LayoutParams(0, dp(52)).apply {
+                gravity = Gravity.CENTER_VERTICAL
+            }
+        }
+        dock.addView(dockIndicator)
+
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val tabs = listOf(
+            Triple(R.drawable.ic_tab_home, "Home", 0),
+            Triple(android.R.drawable.ic_menu_compass, "Browser", 1),
+            Triple(android.R.drawable.ic_menu_preferences, "Settings", 2),
+        )
+        for ((iconRes, label, index) in tabs) {
+            val item = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(6), dp(7), dp(6), dp(7))
+                isClickable = true
+                isFocusable = true
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener { showTab(index) }
+            }
+            val icon = ImageView(this).apply {
+                setImageResource(iconRes)
+                layoutParams = LinearLayout.LayoutParams(dp(20), dp(20))
+                setColorFilter(colMuted)
+            }
+            val text = TextView(this).apply {
+                text = label
+                textSize = 11.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(colMuted)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(2) }
+            }
+            item.addView(icon)
+            item.addView(text)
+            dockTabParts.add(icon to text)
+            row.addView(item)
+        }
+        dock.addView(row)
+        dock.post {
+            val innerW = dock.width - dock.paddingLeft - dock.paddingRight
+            if (innerW > 0) {
+                dockSegWidth = innerW / 3
+                val lp = dockIndicator.layoutParams as FrameLayout.LayoutParams
+                lp.width = dockSegWidth
+                lp.setMargins(0, 0, 0, 0)
+                dockIndicator.layoutParams = lp
+                dockIndicator.translationX = dock.paddingLeft.toFloat()
+            }
+        }
+        return dock
+    }
+
+    private fun moveDockIndicator(index: Int, animate: Boolean) {
+        if (!::dockIndicator.isInitialized || dockSegWidth <= 0) return
+        val target = dp(5).toFloat() + index * dockSegWidth
+        if (animate) {
+            dockIndicator.animate()
+                .translationX(target)
+                .setDuration(280)
+                .setInterpolator(OvershootInterpolator(1.2f))
+                .start()
+        } else {
+            dockIndicator.translationX = target
+        }
     }
 
     private fun buildHomeTab(): View {
@@ -288,14 +622,14 @@ class MainActivity : AppCompatActivity() {
         }
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(8), dp(16), dp(24))
+            setPadding(dp(16), dp(8), dp(16), dp(110))
         }
 
         statusBanner = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-            background = roundRect(colGreenSurface, colGreenStroke, dp(14))
+            setPadding(dp(15), dp(14), dp(15), dp(14))
+            background = roundRect(colGreenSurface, colGreenStroke, 20)
         }
         val statusTextCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -313,9 +647,11 @@ class MainActivity : AppCompatActivity() {
         statusTextCol.addView(statusTitle)
         statusTextCol.addView(statusSub)
         pauseBtn = Button(this).apply {
+            text = "Pause"
             isAllCaps = false
             setTextColor(colText)
-            background = roundRect(colSurface, colStroke, dp(8))
+            setCompoundDrawablePadding(dp(6))
+            background = roundRect(colSurface, colStrokeStrong, 12)
             setOnClickListener {
                 val next = !BridgeHub.paused
                 BridgeHub.paused = next
@@ -331,15 +667,35 @@ class MainActivity : AppCompatActivity() {
         statusBanner.addView(pauseBtn)
         col.addView(statusBanner)
 
-        // Connect card (Tailscale login + live pairing code + MCP URL)
+        // Connect card
         val connectCard = card().apply {
-            addView(sectionHeading("Connect your AI agent"))
+            val titleRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            titleRow.addView(sectionHeading("Connect your AI agent"))
+            val titleSpacer = View(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+            }
+            titleRow.addView(titleSpacer)
+            tlsBadge = TextView(this@MainActivity).apply {
+                text = "TLS OK"
+                textSize = 10.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(colGreenText)
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                background = roundRect(colGreenSurface, colGreenStroke, 999)
+                visibility = View.GONE
+            }
+            titleRow.addView(tlsBadge)
+            addView(titleRow)
+            addView(bodyText("OAuth 2.0 (RFC 7591 + PKCE S256). Share the prompt, then give the 6-digit code manually."))
 
             tsAuthBtn = Button(this@MainActivity).apply {
                 text = "Sign in to Tailscale"
                 isAllCaps = false
                 setTextColor(Color.WHITE)
-                background = roundRect(colGreen, colGreen, dp(10))
+                background = roundRect(colGreen, colGreen, 13)
                 visibility = View.GONE
                 setOnClickListener {
                     if (currentAuthUrl.isNotEmpty()) {
@@ -353,58 +709,146 @@ class MainActivity : AppCompatActivity() {
             }
             addView(tsAuthBtn)
 
-            addView(labelText("6-digit pairing code (enter on consent page only)"))
-            val codeRow = LinearLayout(this@MainActivity).apply {
+            val codeLabelRow = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(12) }
             }
-            pairingCodeText = TextView(this@MainActivity).apply {
-                text = "------"
-                textSize = 30f
-                typeface = Typeface.MONOSPACE
-                setTextColor(colText)
-                letterSpacing = 0.2f
+            val codeLabel = TextView(this@MainActivity).apply {
+                text = "6-digit pairing code"
+                textSize = 12f
+                setTextColor(colMuted)
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
-            val newCodeBtn = inlineButton("New") {
-                bgExec.execute {
-                    val res = ControlClient.rotateCode()
-                    val code = res?.optString("pairing_code")
-                    if (!code.isNullOrEmpty()) {
-                        mainHandler.post { pairingCodeText.text = code }
+            codeLabelRow.addView(codeLabel)
+            hideShowBtn = inlineButton("Show") {
+                pairingVisible = !pairingVisible
+                mainHandler.removeCallbacks(hidePairingRunnable)
+                if (pairingVisible) {
+                    mainHandler.postDelayed(hidePairingRunnable, 30_000)
+                }
+                renderPairing(false)
+            }
+            codeLabelRow.addView(hideShowBtn)
+            addView(codeLabelRow)
+
+            val vaultRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(6) }
+            }
+            val digitsRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            pairingTiles.clear()
+            for (i in 0 until 6) {
+                val tile = TextView(this@MainActivity).apply {
+                    text = "•"
+                    textSize = 22f
+                    typeface = Typeface.MONOSPACE
+                    setTypeface(null, Typeface.BOLD)
+                    setTextColor(colText)
+                    gravity = Gravity.CENTER
+                    background = roundRect(colTileBg, colStroke, 12)
+                    layoutParams = LinearLayout.LayoutParams(0, dp(46), 1f).apply {
+                        if (i > 0) leftMargin = dp(5)
+                    }
+                }
+                pairingTiles.add(tile)
+                digitsRow.addView(tile)
+            }
+            vaultRow.addView(digitsRow)
+            val newCodeBtn = Button(this@MainActivity).apply {
+                text = "New"
+                isAllCaps = false
+                setTextColor(colText)
+                background = roundRect(colSurface, colStrokeStrong, 12)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { leftMargin = dp(8) }
+                setOnClickListener {
+                    bgExec.execute {
+                        val res = ControlClient.rotateCode()
+                        val code = res?.optString("pairing_code")
+                        if (!code.isNullOrEmpty()) {
+                            mainHandler.post {
+                                val changed = code != cachedPairingCode
+                                cachedPairingCode = code
+                                renderPairing(changed)
+                            }
+                        }
                     }
                 }
             }
-            codeRow.addView(pairingCodeText)
-            codeRow.addView(newCodeBtn)
-            addView(codeRow)
+            vaultRow.addView(newCodeBtn)
+            addView(vaultRow)
 
-            addView(labelText("MCP URL"))
-            val urlRow = LinearLayout(this@MainActivity).apply {
+            val urlLabelRow = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(14) }
             }
-            mcpUrlText = TextView(this@MainActivity).apply {
-                text = "Starting Tailscale…"
+            val urlLabel = TextView(this@MainActivity).apply {
+                text = "MCP endpoint URL"
                 textSize = 12f
-                typeface = Typeface.MONOSPACE
-                setTextColor(colDim)
+                setTextColor(colMuted)
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
+            urlLabelRow.addView(urlLabel)
             val copyUrlBtn = inlineButton("Copy") {
                 val toCopy = if (currentMcpUrl.isNotEmpty()) currentMcpUrl else "http://127.0.0.1:${BridgeService.MCP_PORT}/mcp"
                 val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
                 cm.setPrimaryClip(ClipData.newPlainText("BrowsAI MCP URL", toCopy))
-                Toast.makeText(this@MainActivity, "Copied MCP URL", Toast.LENGTH_SHORT).show()
+                copiedFeedback(it)
             }
-            urlRow.addView(mcpUrlText)
-            urlRow.addView(copyUrlBtn)
-            addView(urlRow)
+            urlLabelRow.addView(copyUrlBtn)
+            addView(urlLabelRow)
+
+            val monoBox = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(10), dp(9), dp(10), dp(9))
+                background = roundRect(colLogBg, colStroke, 12)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(6) }
+            }
+            mcpUrlText = TextView(this@MainActivity).apply {
+                text = "Starting Tailscale…"
+                textSize = 11f
+                typeface = Typeface.MONOSPACE
+                setTextColor(colDim)
+                maxLines = 2
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                )
+            }
+            monoBox.addView(mcpUrlText)
+            addView(monoBox)
+
             val copyPromptBtn = Button(this@MainActivity).apply {
                 text = "Copy AI pairing prompt"
                 isAllCaps = false
                 setTextColor(colText)
-                background = roundRect(colSurfaceAlt, colStroke, dp(10))
+                background = roundRect(colSurface, colStrokeStrong, 13)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(11) }
                 setOnClickListener {
                     if (currentMcpUrl.isEmpty()) {
                         Toast.makeText(this@MainActivity, "Wait for LIVE status + MCP URL first", Toast.LENGTH_LONG).show()
@@ -420,29 +864,54 @@ class MainActivity : AppCompatActivity() {
                         """.trimIndent()
                         val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
                         cm.setPrimaryClip(ClipData.newPlainText("BrowsAI pairing prompt", prompt))
-                        Toast.makeText(this@MainActivity, "Copied AI pairing prompt - paste it to your AI", Toast.LENGTH_LONG).show()
+                        copiedFeedback(it as Button)
                     }
                 }
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { topMargin = dp(10) }
             }
             addView(copyPromptBtn)
         }
         col.addView(connectCard)
 
-        // Access & Protection card
+        // Access & Traffic Sandbox card
         val accessCard = card().apply {
-            addView(sectionHeading("Access & Traffic Sandbox"))
-            clientsText = bodyText("0 paired agents")
-            addView(clientsText)
-            addView(
-                bodyText(
-                    "Open web + automatic safety guard. No Android Accessibility permissions.\n" +
-                        "Blocks file://, content://, intent://, localhost, LAN, and Tailscale internal IPs.",
-                ),
-            )
+            val titleRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            titleRow.addView(sectionHeading("Access & Traffic Sandbox"))
+            val titleSpacer = View(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+            }
+            titleRow.addView(titleSpacer)
+            clientsText = TextView(this@MainActivity).apply {
+                text = "0 paired agents"
+                textSize = 10.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(colDim)
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                background = roundRect(colTileBg, colStroke, 999)
+            }
+            titleRow.addView(clientsText)
+            addView(titleRow)
+            addView(bodyText("Isolated WebView with dual-layer URL policy (Go + Kotlin). Internal IPs and non-HTTP schemes are always blocked."))
+
+            val chipScroll = android.widget.HorizontalScrollView(this@MainActivity).apply {
+                isHorizontalScrollBarEnabled = false
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(8) }
+            }
+            val chipRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+            }
+            chipRow.addView(chip("0% Accessibility", true))
+            chipRow.addView(chip("LAN Blocked", false))
+            chipRow.addView(chip("PII Redacted", false))
+            chipRow.addView(chip("12 MCP Tools", false))
+            chipScroll.addView(chipRow)
+            addView(chipScroll)
+
             val btnRow = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 layoutParams = LinearLayout.LayoutParams(
@@ -450,30 +919,12 @@ class MainActivity : AppCompatActivity() {
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                 ).apply { topMargin = dp(12) }
             }
-            val revokeBtn = Button(this@MainActivity).apply {
-                text = "Revoke All"
-                isAllCaps = false
-                setTextColor(colRed)
-                background = roundRect(colBg, colStroke, dp(10))
-                setOnClickListener {
-                    bgExec.execute {
-                        val res = ControlClient.revokeAll()
-                        mainHandler.post {
-                            val code = res?.optString("pairing_code")
-                            if (!code.isNullOrEmpty()) pairingCodeText.text = code
-                            clientsText.text = "0 paired agents"
-                            Toast.makeText(this@MainActivity, "All agents revoked", Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                }
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                    .apply { rightMargin = dp(6) }
-            }
+            val revokeBtn = buildHoldRevokeButton()
             val openBtn = Button(this@MainActivity).apply {
                 text = "Open Browser"
                 isAllCaps = false
                 setTextColor(Color.WHITE)
-                background = roundRect(colGreen, colGreen, dp(10))
+                background = roundRect(colGreen, colGreen, 13)
                 setOnClickListener { showTab(1) }
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                     .apply { leftMargin = dp(6) }
@@ -488,6 +939,123 @@ class MainActivity : AppCompatActivity() {
         return scroll
     }
 
+    private data class CopiedState(val text: String, val color: Int, val bg: android.graphics.drawable.Drawable?)
+
+    private fun copiedFeedback(btn: Button) {
+        val state = btn.tag as? CopiedState ?: CopiedState(btn.text.toString(), btn.currentTextColor, btn.background).also {
+            btn.tag = it
+        }
+        btn.text = "Copied ✓"
+        btn.setTextColor(colGreenText)
+        btn.background = roundRect(colGreenSurface, colGreenStroke, 10)
+        mainHandler.postDelayed({
+            btn.text = state.text
+            btn.setTextColor(state.color)
+            btn.background = state.bg
+        }, 1600)
+    }
+
+    private fun buildHoldRevokeButton(): Button {
+        val fill = ClipDrawable(ColorDrawable(colRed), Gravity.LEFT, ClipDrawable.HORIZONTAL)
+        var holdAnimator: ValueAnimator? = null
+        var holding = false
+        return Button(this).apply {
+            text = "Hold: Revoke All"
+            isAllCaps = false
+            setTextColor(colRed)
+            background = roundRect(colDangerSurface, colDangerStroke, 13)
+            foreground = fill
+            foregroundGravity = Gravity.LEFT or Gravity.FILL_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { rightMargin = dp(6) }
+            setOnTouchListener { v, ev ->
+                when (ev.action) {
+                    MotionEvent.ACTION_DOWN -> {
+                        v.parent?.requestDisallowInterceptTouchEvent(true)
+                        holding = true
+                        fill.level = 0
+                        v.animate().scaleX(0.955f).scaleY(0.955f).setDuration(120).start()
+                        holdAnimator?.cancel()
+                        holdAnimator = ValueAnimator.ofInt(0, 10000).apply {
+                            duration = 900
+                            interpolator = LinearInterpolator()
+                            addUpdateListener { a -> fill.level = a.animatedValue as Int }
+                            addListener(object : AnimatorListenerAdapter() {
+                                override fun onAnimationEnd(a: Animator) {
+                                    if (holding && fill.level >= 10000) {
+                                        holding = false
+                                        doRevokeAll()
+                                    }
+                                    fill.level = 0
+                                }
+                            })
+                            start()
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        holding = false
+                        holdAnimator?.cancel()
+                        ValueAnimator.ofInt(fill.level, 0).apply {
+                            duration = 200
+                            addUpdateListener { a -> fill.level = a.animatedValue as Int }
+                            start()
+                        }
+                        v.animate().scaleX(1f).scaleY(1f).setDuration(120).start()
+                        true
+                    }
+                    else -> false
+                }
+            }
+        }
+    }
+
+    private fun doRevokeAll() {
+        bgExec.execute {
+            val res = ControlClient.revokeAll()
+            mainHandler.post {
+                val code = res?.optString("pairing_code")
+                if (!code.isNullOrEmpty()) {
+                    val changed = code != cachedPairingCode
+                    cachedPairingCode = code
+                    renderPairing(changed)
+                }
+                clientsText.text = "0 paired agents"
+                Toast.makeText(this@MainActivity, "All agents revoked", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun chip(text: String, ok: Boolean): TextView {
+        return TextView(this).apply {
+            this.text = text
+            textSize = 10.5f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(if (ok) colGreenText else colDim)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            background = roundRect(
+                if (ok) colGreenSurface else colTileBg,
+                if (ok) colGreenStroke else colStroke,
+                8,
+            )
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { rightMargin = dp(6) }
+        }
+    }
+
+    private fun showHandoffBanner() {
+        handoffBanner.visibility = View.VISIBLE
+        handoffBanner.translationY = -dp(10).toFloat()
+        handoffBanner.alpha = 0f
+        handoffBanner.animate()
+            .translationY(0f).alpha(1f)
+            .setDuration(280)
+            .setInterpolator(OvershootInterpolator(1.2f))
+            .start()
+    }
+
     private fun buildBrowserTab(): View {
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -497,20 +1065,38 @@ class MainActivity : AppCompatActivity() {
         handoffBanner = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = roundRect(colAmberSurface, colAmberStroke, 0)
+            setPadding(dp(12), dp(11), dp(12), dp(11))
+            background = roundRect(colAmberSurface, colAmberStroke, 14)
             visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { setMargins(dp(12), dp(8), dp(12), dp(8)) }
         }
+        val warnIcon = TextView(this).apply {
+            text = "!"
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            setTextColor(colAmber)
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.TRANSPARENT)
+                setStroke(dp(1), colAmber)
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(26), dp(26)).apply { rightMargin = dp(10) }
+        }
+        handoffBanner.addView(warnIcon)
         handoffText = TextView(this).apply {
             setTextColor(colAmberText)
-            textSize = 13f
+            textSize = 12f
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val resumeBtn = Button(this).apply {
-            text = "Resume Agent"
+            text = "Resume"
             isAllCaps = false
             setTextColor(Color.WHITE)
-            background = roundRect(colGreen, colGreen, dp(8))
+            background = roundRect(colGreen, colGreen, 10)
             setOnClickListener {
                 BridgeHub.pendingUserReason = null
                 BridgeHub.paused = false
@@ -526,33 +1112,61 @@ class MainActivity : AppCompatActivity() {
         val urlBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8), dp(6), dp(8), dp(6))
-            setBackgroundColor(colSurface)
+            setPadding(dp(12), dp(6), dp(12), dp(8))
         }
+        val omnibox = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = roundRect(colSurface, colStrokeStrong, 14)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                .apply { rightMargin = dp(6) }
+        }
+        val shieldDot = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(colGreen)
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(10), dp(10)).apply { rightMargin = dp(7) }
+        }
+        omnibox.addView(shieldDot)
         urlInput = EditText(this).apply {
             hint = "https://example.com"
-            setHintTextColor(colDim)
+            setHintTextColor(colMuted)
             setTextColor(colText)
-            textSize = 13f
+            typeface = Typeface.MONOSPACE
+            textSize = 12f
             isSingleLine = true
-            setBackgroundColor(colBg)
-            setPadding(dp(10), dp(8), dp(10), dp(8))
+            setBackgroundColor(Color.TRANSPARENT)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
+        omnibox.addView(urlInput)
+        urlBar.addView(omnibox)
         val goBtn = Button(this).apply {
             text = "Go"
             isAllCaps = false
             setTextColor(Color.WHITE)
-            background = roundRect(colGreen, colGreen, dp(8))
+            background = roundRect(colGreen, colGreen, 12)
             setOnClickListener {
                 val target = urlInput.text.toString().trim()
                 if (target.isNotEmpty()) engine.navigate(target)
             }
         }
-        urlBar.addView(urlInput)
         urlBar.addView(goBtn)
         col.addView(urlBar)
-        col.addView(webView)
+
+        val webFrame = FrameLayout(this).apply {
+            background = roundRect(colBgElev, colStroke, 20)
+            clipChildren = true
+            clipToPadding = true
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f,
+            ).apply { setMargins(dp(12), 0, dp(12), dp(12)) }
+        }
+        webFrame.addView(webView)
+        col.addView(webFrame)
         return col
     }
 
@@ -562,115 +1176,219 @@ class MainActivity : AppCompatActivity() {
         }
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(8), dp(16), dp(24))
+            setPadding(dp(16), dp(8), dp(16), dp(110))
         }
 
         val networkCard = card().apply {
-            addView(sectionHeading("Network mode (embedded Tailscale)"))
-            addView(bodyText("Public Funnel lets cloud agents (Muse, Claude, ChatGPT, Gemini) connect. Tailnet Only restricts access to your private tailnet. Changing mode restarts the bridge."))
-            val row = LinearLayout(this@MainActivity).apply {
+            val titleRow = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            titleRow.addView(sectionHeading("Network mode (tsnet)"))
+            val titleSpacer = View(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+            }
+            titleRow.addView(titleSpacer)
+            val portChip = TextView(this@MainActivity).apply {
+                text = "MCP :${BridgeService.MCP_PORT}"
+                textSize = 10.5f
+                typeface = Typeface.MONOSPACE
+                setTextColor(colMuted)
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                background = roundRect(colTileBg, colStroke, 999)
+            }
+            titleRow.addView(portChip)
+            addView(titleRow)
+            addView(bodyText("Public Funnel connects cloud agents. Tailnet Only locks access to your private tailnet. Changing mode restarts the bridge."))
+
+            val rocker = FrameLayout(this@MainActivity).apply {
+                background = roundRect(colLogBg, colStroke, 13)
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    dp(44),
                 ).apply { topMargin = dp(10) }
+            }
+            rockerThumb = View(this@MainActivity).apply {
+                background = roundRect(colGreen, colGreen, 10)
+                layoutParams = FrameLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT).apply {
+                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                    setMargins(dp(3), dp(3), 0, dp(3))
+                }
+            }
+            rocker.addView(rockerThumb)
+            val rockerRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                )
             }
             modeFunnelBtn = Button(this@MainActivity).apply {
                 text = "Public Funnel"
                 isAllCaps = false
+                setTextColor(Color.WHITE)
+                setBackgroundColor(Color.TRANSPARENT)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
                 setOnClickListener {
                     if (BridgeHub.networkMode != "funnel") {
                         BridgeHub.networkMode = "funnel"
-                        updateModeButtons()
+                        updateModeButtons(true)
                         restartBridgeService()
                     }
                 }
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                    .apply { rightMargin = dp(6) }
             }
             modeTailnetBtn = Button(this@MainActivity).apply {
                 text = "Tailnet Only"
                 isAllCaps = false
+                setTextColor(colDim)
+                setBackgroundColor(Color.TRANSPARENT)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
                 setOnClickListener {
                     if (BridgeHub.networkMode != "tailnet") {
                         BridgeHub.networkMode = "tailnet"
-                        updateModeButtons()
+                        updateModeButtons(true)
                         restartBridgeService()
                     }
                 }
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                    .apply { leftMargin = dp(6) }
             }
-            row.addView(modeFunnelBtn)
-            row.addView(modeTailnetBtn)
-            addView(row)
+            rockerRow.addView(modeFunnelBtn)
+            rockerRow.addView(modeTailnetBtn)
+            rocker.addView(rockerRow)
+            // The Settings tab is GONE at startup, so rocker.width is 0 in a
+            // post block. Derive the segment width from the screen instead:
+            // screen - 16dp column padding *2 - 15dp card padding *2 - 6dp rocker inset.
+            val segW = (resources.displayMetrics.widthPixels - dp(32) - dp(30) - dp(6)) / 2
+            rockerSegWidth = segW
+            val thumbLp = rockerThumb.layoutParams as FrameLayout.LayoutParams
+            thumbLp.width = segW
+            rockerThumb.layoutParams = thumbLp
+            moveRockerThumb(false)
+            addView(rocker)
+            modeHintText = TextView(this@MainActivity).apply {
+                textSize = 10.5f
+                typeface = Typeface.MONOSPACE
+                setTextColor(colMuted)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(8) }
+            }
+            addView(modeHintText)
         }
         col.addView(networkCard)
 
         val blockCard = card().apply {
-            addView(sectionHeading("Owner domain blocklist"))
-            addView(bodyText("Comma-separated domains the AI may never visit (e.g. mybank.com, *.internal.co). Applied to both Go and WebView."))
-            blocklistInput = EditText(this@MainActivity).apply {
-                hint = "mybank.com, *.example.org"
-                setHintTextColor(colDim)
-                setTextColor(colText)
-                textSize = 13f
-                background = roundRect(colBg, colStroke, dp(8))
-                setPadding(dp(10), dp(10), dp(10), dp(10))
+            val titleRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            titleRow.addView(sectionHeading("Owner domain blocklist"))
+            val titleSpacer = View(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+            }
+            titleRow.addView(titleSpacer)
+            blockCountChip = TextView(this@MainActivity).apply {
+                text = "0 blocked"
+                textSize = 10.5f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(colMuted)
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                background = roundRect(colTileBg, colStroke, 999)
+            }
+            titleRow.addView(blockCountChip)
+            addView(titleRow)
+            addView(bodyText("Domains the AI may never visit. Synced to Go policy + Android WebView guard."))
+
+            val inputRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                 ).apply { topMargin = dp(10) }
             }
-            val saveBtn = Button(this@MainActivity).apply {
-                text = "Save blocklist"
+            chipInput = EditText(this@MainActivity).apply {
+                hint = "e.g. mybank.com or *.local"
+                setHintTextColor(colMuted)
+                setTextColor(colText)
+                typeface = Typeface.MONOSPACE
+                textSize = 12f
+                isSingleLine = true
+                setBackgroundColor(Color.TRANSPARENT)
+                background = roundRect(colLogBg, colStrokeStrong, 11)
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { rightMargin = dp(6) }
+            }
+            inputRow.addView(chipInput)
+            val addBtn = Button(this@MainActivity).apply {
+                text = "Add"
                 isAllCaps = false
                 setTextColor(Color.WHITE)
-                background = roundRect(colGreen, colGreen, dp(10))
-                setOnClickListener {
-                    val domains = blocklistInput.text.toString()
-                        .split(",")
-                        .map { it.trim().lowercase() }
-                        .filter { it.isNotEmpty() }
-                        .toSet()
-                    trafficGuard.blocklist = domains
-                    bgExec.execute { ControlClient.setPolicy("open_with_guard", domains) }
-                    Toast.makeText(this@MainActivity, "Blocklist updated (${domains.size})", Toast.LENGTH_SHORT).show()
-                }
+                background = roundRect(colGreen, colGreen, 11)
+                setOnClickListener { addBlocklistChip() }
+            }
+            inputRow.addView(addBtn)
+            addView(inputRow)
+
+            chipsContainer = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { topMargin = dp(10) }
+                ).apply { topMargin = dp(9) }
             }
-            addView(blocklistInput)
-            addView(saveBtn)
+            addView(chipsContainer)
         }
         col.addView(blockCard)
 
         val logCard = card().apply {
-            addView(sectionHeading("Bridge log (tsnet)"))
-            addView(bodyText("Last lines from the embedded Go server — check here for Funnel/TLS cert errors."))
+            val titleRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            titleRow.addView(sectionHeading("Bridge log (tsnet)"))
+            val titleSpacer = View(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+            }
+            titleRow.addView(titleSpacer)
+            refreshLogIcon = TextView(this@MainActivity).apply {
+                text = "↻"
+                textSize = 16f
+                setTextColor(colCyan)
+                setPadding(dp(6), dp(4), dp(2), dp(4))
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { spinRefresh() }
+            }
+            titleRow.addView(refreshLogIcon)
+            val refreshLabel = TextView(this@MainActivity).apply {
+                text = "Refresh"
+                textSize = 12f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(colCyan)
+                setPadding(dp(2), dp(4), dp(6), dp(4))
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { spinRefresh() }
+            }
+            titleRow.addView(refreshLabel)
+            addView(titleRow)
             bridgeLogText = TextView(this@MainActivity).apply {
                 textSize = 10f
                 typeface = Typeface.MONOSPACE
                 setTextColor(colDim)
+                setLineSpacing(0f, 1.3f)
                 setTextIsSelectable(true)
-                setPadding(0, dp(8), 0, 0)
+                setPadding(dp(10), dp(10), dp(10), dp(10))
+                background = roundRect(colLogBg, colStroke, 12)
                 text = "(no log lines yet)"
-            }
-            addView(bridgeLogText)
-            val refreshLogBtn = Button(this@MainActivity).apply {
-                text = "Refresh log"
-                isAllCaps = false
-                setTextColor(Color.WHITE)
-                background = roundRect(colGreen, colGreen, dp(10))
-                setOnClickListener { refreshBridgeLog() }
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { topMargin = dp(10) }
+                ).apply { topMargin = dp(8) }
             }
-            addView(refreshLogBtn)
+            addView(bridgeLogText)
         }
         col.addView(logCard)
 
@@ -678,86 +1396,219 @@ class MainActivity : AppCompatActivity() {
         return scroll
     }
 
-    private fun showTab(index: Int) {
-        homeView.visibility = if (index == 0) View.VISIBLE else View.GONE
-        browserView.visibility = if (index == 1) View.VISIBLE else View.GONE
-        settingsView.visibility = if (index == 2) View.VISIBLE else View.GONE
-        listOf(tabHome, tabBrowser, tabSettings).forEachIndexed { i, btn ->
-            btn.setTextColor(if (i == index) colText else colDim)
-            btn.background = if (i == index) roundRect(colSurface, colStroke, dp(8)) else null
+    private fun spinRefresh() {
+        if (::refreshLogIcon.isInitialized) {
+            refreshLogIcon.animate().rotationBy(360f).setDuration(480).start()
         }
+        refreshBridgeLog()
+    }
+
+    private fun shake(view: View) {
+        val dx = dp(5).toFloat()
+        ObjectAnimator.ofFloat(view, "translationX", 0f, dx, -dx * 0.8f, dx * 0.4f, 0f).apply {
+            duration = 260
+            interpolator = DecelerateInterpolator()
+            start()
+        }
+    }
+
+    private fun addBlocklistChip() {
+        val raw = chipInput.text.toString().trim().lowercase()
+        val valid = Regex("^(\\*\\.)?[a-z0-9-]+(\\.[a-z0-9-]+)+$").matches(raw)
+        if (!valid || chipDomains.contains(raw)) {
+            shake(chipInput)
+            chipInput.background = roundRect(colLogBg, colRed, 11)
+            mainHandler.postDelayed({
+                chipInput.background = roundRect(colLogBg, colStrokeStrong, 11)
+            }, 700)
+            return
+        }
+        chipDomains.add(raw)
+        chipInput.text.clear()
+        renderBlocklistChips()
+        syncBlocklist()
+    }
+
+    private fun renderBlocklistChips() {
+        chipsContainer.removeAllViews()
+        blockCountChip.text = "${chipDomains.size} blocked"
+        val available = if (chipsContainer.width > 0) chipsContainer.width - dp(8)
+            else resources.displayMetrics.widthPixels - dp(48)
+        var row: LinearLayout? = null
+        var rowWidth = 0
+        for (domain in chipDomains) {
+            val chipView = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(8), dp(5), dp(8), dp(5))
+                background = roundRect(colDangerSurface, colDangerStroke, 999)
+            }
+            val label = TextView(this).apply {
+                text = domain
+                textSize = 11f
+                typeface = Typeface.MONOSPACE
+                setTextColor(colRed)
+            }
+            chipView.addView(label)
+            val remove = TextView(this).apply {
+                text = "×"
+                textSize = 15f
+                setTextColor(colRed)
+                setPadding(dp(5), 0, 0, 0)
+                isClickable = true
+                setOnClickListener {
+                    chipDomains.remove(domain)
+                    renderBlocklistChips()
+                    syncBlocklist()
+                }
+            }
+            chipView.addView(remove)
+            chipView.measure(
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
+            )
+            val w = chipView.measuredWidth + dp(6)
+            if (row == null || rowWidth + w > available) {
+                row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { bottomMargin = dp(6) }
+                }
+                chipsContainer.addView(row)
+                rowWidth = 0
+            }
+            chipView.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { rightMargin = dp(6) }
+            // chip-pop entrance
+            chipView.scaleX = 0.82f
+            chipView.scaleY = 0.82f
+            chipView.animate().scaleX(1f).scaleY(1f).setDuration(200)
+                .setInterpolator(OvershootInterpolator(1.4f)).start()
+            row.addView(chipView)
+            rowWidth += w
+        }
+    }
+
+    private fun syncBlocklist() {
+        val domains = chipDomains.toSet()
+        trafficGuard.blocklist = domains
+        bgExec.execute { ControlClient.setPolicy("open_with_guard", domains) }
+    }
+
+    private fun showTab(index: Int) {
+        currentTab = index
+        val views = listOf(homeView, browserView, settingsView)
+        views.forEachIndexed { i, v ->
+            val target = if (i == index) View.VISIBLE else View.GONE
+            if (v.visibility != target) {
+                v.visibility = target
+                if (target == View.VISIBLE) {
+                    v.alpha = 0f
+                    v.translationY = dp(10).toFloat()
+                    v.animate()
+                        .alpha(1f).translationY(0f)
+                        .setDuration(220)
+                        .setInterpolator(DecelerateInterpolator())
+                        .start()
+                }
+            }
+        }
+        dockTabParts.forEachIndexed { i, (icon, label) ->
+            val active = i == index
+            icon.setColorFilter(if (active) colGreenText else colMuted)
+            label.setTextColor(if (active) colGreenText else colMuted)
+        }
+        moveDockIndicator(index, true)
     }
 
     private fun updateStatusBanner(backendState: String? = null) {
         val paused = BridgeHub.paused
         val modeLabel = if (BridgeHub.networkMode == "funnel") "Public Funnel" else "Tailnet Only"
-        if (paused) {
-            statusBanner.background = roundRect(colAmberSurface, colAmberStroke, dp(14))
-            statusTitle.setTextColor(colAmberText)
-            statusTitle.text = "Paused"
-            statusSub.text = "Agent actions are blocked until you resume"
-            pauseBtn.text = "Resume"
-        } else if (backendState == "NeedsLogin") {
-            statusBanner.background = roundRect(colAmberSurface, colAmberStroke, dp(14))
-            statusTitle.setTextColor(colAmberText)
-            statusTitle.text = "Tailscale login needed"
-            statusSub.text = "Tap Sign in to Tailscale below"
-            pauseBtn.text = "Pause"
-        } else if (backendState == "Running" && !currentTlsReady) {
-            statusBanner.background = roundRect(colAmberSurface, colAmberStroke, dp(14))
-            statusTitle.setTextColor(colAmberText)
-            statusTitle.text = "Running · TLS not ready"
-            statusSub.text = currentTlsError.ifEmpty { "Waiting for Funnel TLS certificate…" }.take(80)
-            pauseBtn.text = "Pause"
+        when {
+            paused -> {
+                statusBanner.background = roundRect(colAmberSurface, colAmberStroke, 20)
+                statusTitle.setTextColor(colAmberText)
+                statusTitle.text = "Paused"
+                statusSub.text = "Agent actions are blocked until you resume"
+                pauseBtn.text = "Resume"
+                pauseBtn.setCompoundDrawablesRelativeWithIntrinsicBounds(android.R.drawable.ic_media_play, 0, 0, 0)
+                updateTopPill("PAUSED", false)
+            }
+            backendState == "NeedsLogin" -> {
+                statusBanner.background = roundRect(colAmberSurface, colAmberStroke, 20)
+                statusTitle.setTextColor(colAmberText)
+                statusTitle.text = "Tailscale login needed"
+                statusSub.text = "Tap Sign in to Tailscale below"
+                pauseBtn.text = "Pause"
+                pauseBtn.setCompoundDrawablesRelativeWithIntrinsicBounds(android.R.drawable.ic_media_pause, 0, 0, 0)
+                updateTopPill("SIGN IN", false)
+            }
+            backendState == "Running" && !currentTlsReady -> {
+                statusBanner.background = roundRect(colAmberSurface, colAmberStroke, 20)
+                statusTitle.setTextColor(colAmberText)
+                statusTitle.text = "Running · TLS not ready"
+                statusSub.text = currentTlsError.ifEmpty { "Waiting for Funnel TLS certificate…" }.take(80)
+                pauseBtn.text = "Pause"
+                pauseBtn.setCompoundDrawablesRelativeWithIntrinsicBounds(android.R.drawable.ic_media_pause, 0, 0, 0)
+                updateTopPill("TLS WAIT", false)
+            }
+            else -> {
+                val live = backendState == "Running"
+                statusBanner.background = roundRect(colGreenSurface, colGreenStroke, 20)
+                statusTitle.setTextColor(colGreenText)
+                statusTitle.text = if (live) "LIVE · $modeLabel" else "Starting · $modeLabel"
+                statusSub.text = "MCP server + Traffic Sandbox active"
+                pauseBtn.text = "Pause"
+                pauseBtn.setCompoundDrawablesRelativeWithIntrinsicBounds(android.R.drawable.ic_media_pause, 0, 0, 0)
+                updateTopPill(if (live) "LIVE" else "STARTING", live)
+            }
+        }
+    }
+
+    private fun moveRockerThumb(animate: Boolean) {
+        if (!::rockerThumb.isInitialized || rockerSegWidth <= 0) return
+        val target = dp(3).toFloat() + if (BridgeHub.networkMode == "tailnet") rockerSegWidth else 0
+        if (animate) {
+            rockerThumb.animate().translationX(target).setDuration(260)
+                .setInterpolator(OvershootInterpolator(1.2f)).start()
         } else {
-            statusBanner.background = roundRect(colGreenSurface, colGreenStroke, dp(14))
-            statusTitle.setTextColor(colGreenText)
-            statusTitle.text = if (backendState == "Running") "LIVE · $modeLabel" else "Starting · $modeLabel"
-            statusSub.text = "MCP server + Traffic Sandbox active"
-            pauseBtn.text = "Pause"
+            rockerThumb.translationX = target
         }
     }
 
-    private fun updateModeButtons() {
+    private fun updateModeButtons(animate: Boolean = true) {
         val funnel = BridgeHub.networkMode == "funnel"
-        modeFunnelBtn.setTextColor(if (funnel) Color.WHITE else colDim)
-        modeFunnelBtn.background = roundRect(if (funnel) colGreen else colBg, colStroke, dp(8))
-        modeTailnetBtn.setTextColor(if (!funnel) Color.WHITE else colDim)
-        modeTailnetBtn.background = roundRect(if (!funnel) colGreen else colBg, colStroke, dp(8))
-    }
-
-    private fun tabButton(label: String, onClick: () -> Unit): Button {
-        return Button(this).apply {
-            text = label
-            isAllCaps = false
-            textSize = 12f
-            minHeight = dp(32)
-            minimumHeight = dp(32)
-            minWidth = dp(64)
-            minimumWidth = dp(64)
-            setPadding(dp(10), dp(4), dp(10), dp(4))
-            setOnClickListener { onClick() }
+        if (::modeFunnelBtn.isInitialized) {
+            modeFunnelBtn.setTextColor(if (funnel) Color.WHITE else colDim)
+            modeTailnetBtn.setTextColor(if (!funnel) Color.WHITE else colDim)
         }
+        if (::modeHintText.isInitialized) {
+            modeHintText.text = "Mode: ${if (funnel) "Public Funnel" else "Tailnet Only"} · Restarting bridge reloads TLS"
+        }
+        if (::rockerThumb.isInitialized) moveRockerThumb(animate)
     }
 
-    private fun inlineButton(label: String, onClick: () -> Unit): Button {
+    private fun inlineButton(label: String, onClick: (Button) -> Unit): Button {
         return Button(this).apply {
             text = label
             isAllCaps = false
-            textSize = 12f
-            setTextColor(colBlue)
-            background = null
-            minHeight = dp(32)
-            minimumHeight = dp(32)
-            setOnClickListener { onClick() }
+            setTextColor(colCyan)
+            background = roundRect(Color.TRANSPARENT, Color.TRANSPARENT, 10)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            setOnClickListener { onClick(this) }
         }
     }
 
     private fun card(): LinearLayout {
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-            background = roundRect(colSurface, colStroke, dp(14))
+            setPadding(dp(15), dp(15), dp(15), dp(15))
+            background = roundRect(colSurface, colStroke, 20)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -774,30 +1625,22 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun labelText(text: String): TextView {
-        return TextView(this).apply {
-            this.text = text
-            textSize = 12f
-            setTextColor(colDim)
-            setPadding(0, dp(12), 0, dp(4))
-        }
-    }
-
     private fun bodyText(text: String): TextView {
         return TextView(this).apply {
             this.text = text
-            textSize = 13f
+            textSize = 12.5f
             setTextColor(colDim)
             setLineSpacing(dp(2).toFloat(), 1f)
             setPadding(0, dp(6), 0, 0)
         }
     }
 
-    private fun roundRect(fill: Int, stroke: Int, radius: Int): GradientDrawable {
+    private fun roundRect(fill: Int, stroke: Int, radiusDp: Int): GradientDrawable {
         return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(radiusDp).toFloat()
             setColor(fill)
             setStroke(dp(1), stroke)
-            cornerRadius = radius.toFloat()
         }
     }
 
@@ -806,6 +1649,8 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         polling = false
         mainHandler.removeCallbacks(pollTask)
+        mainHandler.removeCallbacks(hidePairingRunnable)
+        breathAnimator?.cancel()
         bgExec.shutdownNow()
         BridgeHub.onUserHandoff = null
         BridgeHub.engine = null
