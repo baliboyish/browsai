@@ -7,11 +7,13 @@ import android.app.Service
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
+import java.io.File
 import java.security.SecureRandom
 
 /**
  * Foreground service that generates a per-launch RPC secret, starts the sealed
- * LocalRpcServer on 127.0.0.1:18787, and is ready to supervise libtsfunnel.so.
+ * LocalRpcServer on 127.0.0.1:18787, copies contract assets, and launches the
+ * embedded Go MCP server (`libtsfunnel.so`) via ProcessBuilder.
  */
 class BridgeService : Service() {
 
@@ -20,26 +22,80 @@ class BridgeService : Service() {
         const val NOTIFICATION_ID = 1001
         const val RPC_PORT = 18787
         const val CONTROL_PORT = 18788
+        const val MCP_PORT = 8787
     }
 
-    private var launchSecret: String = ""
     private var rpcServer: LocalRpcServer? = null
+    private var tsfunnelProcess: Process? = null
 
     override fun onCreate() {
         super.onCreate()
-        launchSecret = generateSecret()
-        rpcServer = LocalRpcServer(RPC_PORT, launchSecret).also { it.start() }
+        val secret = generateSecret()
+        BridgeHub.launchSecret = secret
+
+        rpcServer = LocalRpcServer(RPC_PORT, secret).also { it.start() }
+        val contractDir = copyContractAssets()
+        startTsfunnel(secret, contractDir)
+
         createChannel()
-        startForeground(NOTIFICATION_ID, buildNotification("MCP bridge listening on 127.0.0.1:$RPC_PORT"))
+        startForeground(
+            NOTIFICATION_ID,
+            buildNotification("MCP bridge live · no Accessibility used"),
+        )
     }
 
     override fun onDestroy() {
+        try {
+            tsfunnelProcess?.destroy()
+        } catch (_: Exception) {
+        }
+        tsfunnelProcess = null
         rpcServer?.stop()
         rpcServer = null
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun startTsfunnel(secret: String, contractDir: File) {
+        val bin = File(applicationInfo.nativeLibraryDir, "libtsfunnel.so")
+        if (!bin.exists()) {
+            BridgeHub.serverStatus = "Embedded binary missing (${bin.name})"
+            return
+        }
+        try {
+            val pb = ProcessBuilder(bin.absolutePath)
+                .directory(filesDir)
+                .redirectErrorStream(true)
+            pb.environment().apply {
+                put("BROWSAI_MODE", BridgeHub.networkMode)
+                put("BROWSAI_LISTEN_ADDR", "127.0.0.1:$MCP_PORT")
+                put("BROWSAI_RPC_ADDR", "http://127.0.0.1:$RPC_PORT")
+                put("BROWSAI_CONTROL_ADDR", "127.0.0.1:$CONTROL_PORT")
+                put("BROWSAI_SECRET", secret)
+                put("BROWSAI_CONTRACT_DIR", contractDir.absolutePath)
+            }
+            tsfunnelProcess = pb.start()
+            BridgeHub.serverStatus = "MCP server running on 127.0.0.1:$MCP_PORT"
+        } catch (e: Exception) {
+            BridgeHub.serverStatus = "Failed to start server: ${e.message}"
+        }
+    }
+
+    private fun copyContractAssets(): File {
+        val dir = File(filesDir, "contract").apply { mkdirs() }
+        val files = listOf("mcp-initialize.json", "mcp-tools.json", "events.txt")
+        for (name in files) {
+            try {
+                assets.open("contract/$name").use { input ->
+                    File(dir, name).outputStream().use { output -> input.copyTo(output) }
+                }
+            } catch (_: Exception) {
+                // Skip if missing in asset bundle
+            }
+        }
+        return dir
+    }
 
     private fun generateSecret(): String {
         val bytes = ByteArray(24)

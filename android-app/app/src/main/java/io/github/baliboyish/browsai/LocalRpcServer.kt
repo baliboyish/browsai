@@ -19,6 +19,8 @@ import java.util.concurrent.atomic.AtomicReference
 object BridgeHub {
     @Volatile var engine: WebViewEngine? = null
     @Volatile var trafficGuard: TrafficGuard? = null
+    @Volatile var launchSecret: String = ""
+    @Volatile var serverStatus: String = "Starting…"
     @Volatile var paused: Boolean = false
     @Volatile var networkMode: String = "funnel" // "funnel" | "tailnet"
     @Volatile var pendingUserReason: String? = null
@@ -217,6 +219,51 @@ class LocalRpcServer(
                 val arr = JSONArray()
                 BridgeHub.consoleLogs.takeLast(args.optInt("limit", 50).coerceIn(1, 200)).forEach { arr.put(it) }
                 JSONObject().put("outcome", "sent").put("untrusted_page_data", true).put("entries", arr)
+            }
+            "browser_tabs" -> {
+                val action = args.optString("action", "list")
+                if (action == "new") {
+                    val url = args.optString("url")
+                    if (url.isNotEmpty()) {
+                        val out = engine.navigate(url)
+                        return outcomeJson(out).put("tab_id", "tab_1")
+                    }
+                }
+                val tabs = JSONArray().put(
+                    JSONObject()
+                        .put("tab_id", "tab_1")
+                        .put("active", true)
+                        .put("url", engine.currentUrl)
+                        .put("title", engine.currentTitle),
+                )
+                JSONObject().put("outcome", "sent").put("tabs", tabs)
+            }
+            "browser_wait" -> {
+                val targetText = args.optString("text")
+                val urlContains = args.optString("url_contains")
+                val timeoutMs = args.optInt("timeout_ms", 8000).coerceIn(200, 30000)
+                val deadline = System.currentTimeMillis() + timeoutMs
+                var matched = false
+                while (System.currentTimeMillis() < deadline) {
+                    val curUrl = engine.currentUrl
+                    val urlOk = urlContains.isEmpty() || curUrl.contains(urlContains, ignoreCase = true)
+                    val textOk = if (targetText.isEmpty()) {
+                        true
+                    } else {
+                        val snap = awaitString { cb -> engine.snapshot(onlyInteractive = false, maxNodes = 200, onResult = cb) }
+                        snap.contains(targetText, ignoreCase = true)
+                    }
+                    if (urlOk && textOk) {
+                        matched = true
+                        break
+                    }
+                    Thread.sleep(300)
+                }
+                if (matched) {
+                    JSONObject().put("outcome", "sent").put("matched", true).put("url", engine.currentUrl)
+                } else {
+                    JSONObject().put("outcome", "not_sent").put("error_code", "wait_timeout").put("hint", "Condition not met before timeout.")
+                }
             }
             "browser_request_user" -> {
                 val reason = args.optString("reason", "Manual action required in Browser tab.")
