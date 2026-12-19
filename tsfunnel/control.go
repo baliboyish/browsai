@@ -6,7 +6,7 @@ import (
 	"net/http"
 )
 
-// ControlServer exposes the sealed local control plane (127.0.0.1:18788) used
+// ControlServer exposes the sealed local control plane (127.0.0.1:19788) used
 // by the Android app UI (Home | Settings) to inspect state, pause/resume,
 // rotate the pairing code, revoke all clients, and update traffic policy.
 type ControlServer struct {
@@ -57,6 +57,9 @@ func (c *ControlServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		resp["dns_name"] = st.DNSName
 		resp["mcp_url"] = st.MCPURL
 		resp["ts_error"] = st.Error
+		resp["tls_ready"] = st.TLSReady
+		resp["cert_domains"] = st.CertDomains
+		resp["funnel_tls_error"] = st.TLSError
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

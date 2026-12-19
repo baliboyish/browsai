@@ -35,10 +35,23 @@ object BridgeHub {
             consoleLogs.removeAt(0)
         }
     }
+
+    private val serverLogBuffer = CopyOnWriteArrayList<String>()
+
+    fun recordServerLine(line: String) {
+        val trimmed = line.take(240)
+        lastServerLine = trimmed
+        serverLogBuffer.add(trimmed)
+        while (serverLogBuffer.size > 200) {
+            serverLogBuffer.removeAt(0)
+        }
+    }
+
+    fun serverLogLines(): List<String> = serverLogBuffer.toList()
 }
 
 /**
- * Sealed loopback RPC server (127.0.0.1:18787) that accepts JSON tool calls
+ * Sealed loopback RPC server (127.0.0.1:19787) that accepts JSON tool calls
  * from the embedded Go MCP server only when `X-BrowsAI-Secret` matches.
  */
 class LocalRpcServer(

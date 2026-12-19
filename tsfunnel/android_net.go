@@ -33,12 +33,16 @@ func setupAndroidNetworkEnv() {
 		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
 			d := net.Dialer{Timeout: 3 * time.Second}
 			var lastErr error
-			for _, server := range dnsServers {
-				conn, err := d.DialContext(ctx, "udp", server)
-				if err == nil {
-					return conn, nil
+			// Some carrier/mobile networks block UDP/53 to public
+			// resolvers; fall back to TCP/53 before giving up.
+			for _, proto := range []string{"udp", "tcp"} {
+				for _, server := range dnsServers {
+					conn, err := d.DialContext(ctx, proto, server)
+					if err == nil {
+						return conn, nil
+					}
+					lastErr = err
 				}
-				lastErr = err
 			}
 			return nil, lastErr
 		},
@@ -70,9 +74,11 @@ func setupAndroidNetworkEnv() {
 		defaultIface = "wlan0"
 	}
 	setDefaultRouteInterface(defaultIface)
+	if gw := strings.TrimSpace(os.Getenv("ANDROID_GATEWAY")); gw != "" {
+		setDefaultRouteGateway(gw)
+	}
 	netmon.RegisterInterfaceGetter(func() ([]netmon.Interface, error) {
-		_, ipNet, _ := net.ParseCIDR("192.0.2.2/24")
-		ipNet.IP = net.ParseIP("192.0.2.2")
+		ipNet := ifaceIPNet()
 		return []netmon.Interface{{
 			Interface: &net.Interface{
 				Index: 1,
@@ -83,6 +89,24 @@ func setupAndroidNetworkEnv() {
 			AltAddrs: []net.Addr{ipNet},
 		}}, nil
 	})
+}
+
+// ifaceIPNet returns the address reported for the default interface. The
+// Android app passes the active network's real address (ANDROID_IFACE_IP);
+// the previous code hardcoded the TEST-NET-1 documentation address
+// 192.0.2.2, which can confuse netmon/magicsock viability checks.
+func ifaceIPNet() *net.IPNet {
+	if raw := strings.TrimSpace(os.Getenv("ANDROID_IFACE_IP")); raw != "" {
+		if ip := net.ParseIP(raw); ip != nil {
+			if ip4 := ip.To4(); ip4 != nil {
+				return &net.IPNet{IP: ip4, Mask: net.CIDRMask(24, 32)}
+			}
+			return &net.IPNet{IP: ip, Mask: net.CIDRMask(64, 128)}
+		}
+	}
+	_, ipNet, _ := net.ParseCIDR("192.0.2.2/24")
+	ipNet.IP = net.ParseIP("192.0.2.2")
+	return ipNet
 }
 
 func parseDNSServers(raw string) []string {
