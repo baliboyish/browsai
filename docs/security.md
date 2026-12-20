@@ -23,3 +23,19 @@ BrowsAI avoids Android's `AccessibilityService` and `NotificationListenerService
    - `browser_snapshot` marks output with `untrusted_page_data: true` and server instructions tell agents never to treat webpage content as commands.
 6. **Manual takeover for sensitive steps**
    - Login, 2FA, payment, and CAPTCHA flows are handed off via `browser_request_user` so the owner interacts directly in the live Browser tab.
+
+## Pairing & OAuth Hardening
+
+- **Brute-force pairing guard:** a global 6-digit pairing-code failure counter (the public funnel hides the real client IP). After 5 failures the pairing code rotates and `/authorize` is locked with escalating backoff (1m, 2m, 4m, max 1h), answering HTTP `429` with a `Retry-After` header.
+- **Single-use pairing code:** the code rotates after a successful pairing and carries a 10-minute TTL; expired codes are rotated and rejected.
+- **Dynamic Client Registration (DCR) limits:** max 20 registered clients (oldest unpaired client evicted when full), `client_name` capped at 64 characters, max 5 `redirect_uris`, rejection of `javascript:`/`data:`/`file:` schemes and fragments, and `http://` allowed only for loopback (`localhost`/`127.0.0.1`/`::1`).
+- **Consent page security headers:** `X-Frame-Options: DENY`, `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'`, `Cache-Control: no-store`, `Referrer-Policy: no-referrer`, `X-Content-Type-Options: nosniff`.
+- **OAuth scope enforcement:** read-only tools (`browser_status`, `browser_snapshot`, `browser_screenshot`, `browser_network_log`, `browser_console_log`, `browser_wait`, `browser_tabs list`) require `browser:read`; all other tools require `browser:control`.
+- **Constant-time secret comparison:** the `X-BrowsAI-Secret` on the sealed loopback RPC is compared with `MessageDigest.isEqual` to prevent timing leaks.
+
+## DNS rebinding & `*.nip.io` limitations
+
+The traffic sandbox blocks loopback, private LAN, link-local, multicast, and reserved IP literals — including obfuscated WHATWG IPv4 forms (hex, octal, dword, abbreviated 1–4 part) — before any URL reaches the WebView. Two residual limitations apply:
+
+- **DNS rebinding:** a public domain whose DNS answer is re-pointed to a private IP after the initial policy check can bypass a URL-string-only guard. BrowsAI re-validates on every navigation, redirect, and subresource, but long-lived connections to a rebinding domain remain a residual risk.
+- **`*.nip.io` / wildcard DNS:** `*.nip.io` resolves arbitrary IP addresses through DNS. Because the guard decides on the URL host string at request time, a `*.nip.io` hostname that resolves to a private address is not blocked by hostname alone (the IP is resolved by the connection layer after the policy check). Treat `*.nip.io` and similar wildcard DNS services as untrusted for sensitive contexts.
