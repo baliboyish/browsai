@@ -1,9 +1,11 @@
-# BrowsAI
+# Aibrows
+
+*(Package ID: `io.github.baliboyish.browsai`, formerly BrowsAI)*
 
 Turn an Android phone browser into a remote **MCP server** for **Muse, Claude, ChatGPT, and Gemini** — using **[DroidPod](https://github.com/HyunSeob/droidpod)'s** exact network/MCP protocol architecture, **without** the Android Accessibility sandbox.
 
 > **No Accessibility Service. No Notification Listener. No Restricted Settings.**
-> BrowsAI runs inside an isolated Android `WebView` + an **MCP Traffic Sandbox**.
+> Aibrows runs inside an isolated Android `WebView` + an **MCP Traffic Sandbox**.
 
 ## Architecture
 
@@ -14,7 +16,7 @@ Remote MCP client (Muse / Claude / ChatGPT / Gemini)
 Public Funnel or Tailnet Only   (switchable in Settings)
         │
         ▼
-Android phone — BrowsAI (io.github.baliboyish.browsai)
+Android phone — Aibrows (io.github.baliboyish.browsai)
   ├── tsfunnel/ (Go)        MCP server + TrafficPolicy gate + Tailscale seam
   │     └── 127.0.0.1:19787  sealed with per-launch X-BrowsAI-Secret
   └── android-app/ (Kotlin) WebView + TrafficGuard + SnapshotJs + BridgeService

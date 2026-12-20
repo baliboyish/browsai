@@ -157,14 +157,14 @@ class LocalRpcServer(
             return JSONObject()
                 .put("outcome", "not_sent")
                 .put("error_code", "bridge_paused")
-                .put("hint", "BrowsAI is paused on the phone.")
+                .put("hint", "Aibrows is paused on the phone.")
         }
 
         if (engine == null) {
             return JSONObject()
                 .put("outcome", "not_sent")
                 .put("error_code", "engine_not_ready")
-                .put("hint", "Open BrowsAI's Browser tab once.")
+                .put("hint", "Open Aibrows's Browser tab once.")
         }
 
         return when (name) {

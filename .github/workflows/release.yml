@@ -85,10 +85,10 @@ jobs:
           CERT_INFO=$("$APKSIGNER" verify --print-certs "$APK_OUT")
           echo "$CERT_INFO"
           SHA256=$(echo "$CERT_INFO" | awk '/SHA-256 digest:/{print $NF; exit}')
-          NOTES="BrowsAI ${TAG} (arm64-v8a)\n\nBuilt with fresh embedded \`libtsfunnel.so\`.\n\n**APK Signing Cert SHA-256:** \`${SHA256}\`\n\n> Upgrading from an ephemeral debug-signed build (\`<= v0.3.8\`) requires one final uninstall/reinstall; future releases signed with this keystore update in-place via Obtainium."
+          NOTES="Aibrows ${TAG} (arm64-v8a)\n\nBuilt with fresh embedded \`libtsfunnel.so\`.\n\n**APK Signing Cert SHA-256:** \`${SHA256}\`\n\n> Upgrading from an ephemeral debug-signed build (\`<= v0.3.8\`) requires one final uninstall/reinstall; future releases signed with this keystore update in-place via Obtainium."
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK_OUT" --clobber
           else
-            gh release create "$TAG" "$APK_OUT" --title "BrowsAI ${TAG}" --notes "$(printf '%b' "$NOTES")"
+            gh release create "$TAG" "$APK_OUT" --title "Aibrows ${TAG}" --notes "$(printf '%b' "$NOTES")"
           fi

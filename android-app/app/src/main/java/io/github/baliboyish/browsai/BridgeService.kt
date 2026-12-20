@@ -170,7 +170,7 @@ class BridgeService : Service() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "BrowsAI MCP Bridge",
+                "Aibrows MCP Bridge",
                 NotificationManager.IMPORTANCE_LOW,
             )
             getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
@@ -185,9 +185,9 @@ class BridgeService : Service() {
             Notification.Builder(this)
         }
         return builder
-            .setContentTitle("BrowsAI")
+            .setContentTitle("Aibrows")
             .setContentText(text)
-            .setSmallIcon(android.R.drawable.ic_menu_compass)
+            .setSmallIcon(R.drawable.ic_stat_aibrows)
             .setOngoing(true)
             .build()
     }

@@ -203,7 +203,7 @@ func (s *MCPServer) handleToolCall(w http.ResponseWriter, r *http.Request, req j
 		writeToolResult(w, req.ID, map[string]any{
 			"outcome":    "not_sent",
 			"error_code": "bridge_paused",
-			"hint":       "BrowsAI is paused on the phone. Tap Resume in the Home tab.",
+			"hint":       "Aibrows is paused on the phone. Tap Resume in the Home tab.",
 		}, true)
 		return
 	}

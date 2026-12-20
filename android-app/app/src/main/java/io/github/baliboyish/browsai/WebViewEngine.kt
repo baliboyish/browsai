@@ -32,7 +32,7 @@ class WebViewEngine(
     override fun navigate(url: String): ActionOutcome {
         val blocked = trafficGuard.checkUrl(url)
         if (blocked != null) {
-            return ActionOutcome("not_sent", blocked, "Blocked by BrowsAI Traffic Sandbox")
+            return ActionOutcome("not_sent", blocked, "Blocked by Aibrows Traffic Sandbox")
         }
         main.post { webView.loadUrl(url) }
         return ActionOutcome("sent")
