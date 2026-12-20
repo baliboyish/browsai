@@ -72,7 +72,7 @@ class HostPolicyTest {
 
     private fun extractString(obj: String, key: String): String {
         val regex = Regex("\"" + key + "\"\\s*:\\s*\"([^\"]*)\"")
-        return regex.find(obj)?.groupValues?.getOrElse(1) { "" }
+        return regex.find(obj)?.groupValues?.getOrElse(1) { "" } ?: ""
     }
 
     private fun extractBool(obj: String, key: String): Boolean {
