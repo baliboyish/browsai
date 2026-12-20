@@ -189,9 +189,9 @@ object HostPolicy {
         ipv6BigInteger(h)?.let { ip ->
             // IPv4-mapped IPv6 (::ffff:a.b.c.d): high 80 bits zero, next 16 = 0xffff
             val high80 = ip.shiftRight(48)
-            val mid16 = (ip.shiftRight(32)) and 0xFFFF
-            if (high80.equals(BigInteger.ZERO) && mid16 == 0xFFFF.toInt()) {
-                val v4 = (ip and BigInteger.valueOf(0xFFFFFFFFL)).toLong()
+            val mid16 = ip.shiftRight(32).and(BigInteger.valueOf(0xFFFF)).toInt()
+            if (high80.equals(BigInteger.ZERO) && mid16 == 0xFFFF) {
+                val v4 = ip.and(BigInteger.valueOf(0xFFFFFFFFL)).toLong()
                 return ipv4Cidrs.any { ipv4InCidr(v4, it) }
             }
             return ipv6Cidrs.any { ipv6InCidr(ip, it) }
