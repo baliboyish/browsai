@@ -70,6 +70,11 @@ type persistedOAuth struct {
 const (
 	accessTokenTTL  = 30 * 24 * time.Hour
 	refreshTokenTTL = 90 * 24 * time.Hour
+
+	// Pairing code hardening (PR fix/pairing-oauth-hardening).
+	pairingCodeTTL   = 10 * time.Minute // TTL of the 6-digit pairing code
+	pairingMaxFails  = 5                // failed attempts before lockout
+	pairingBackoffMax = time.Hour       // maximum lockout backoff
 )
 
 func hashToken(raw string) string {
@@ -83,11 +88,17 @@ type OAuthServer struct {
 	mu            sync.Mutex
 	baseURL       string
 	pairingCode   string
+	pairingIssuedAt time.Time // when the current pairing code was issued (TTL enforcement)
 	clients       map[string]oauthClient
 	codes         map[string]authCode
 	tokens        map[string]accessToken // keyed by token hash
 	refreshTokens map[string]accessToken // keyed by refresh-token hash
 	storePath     string                 // optional JSON persistence (clients + token hashes)
+
+	// pairing brute-force guard
+	guardFailCount    int
+	guardLockoutUntil time.Time
+	guardBackoffLevel int // 0 = none, 1..4 = escalating backoff (1m/2m/4m/1h max)
 }
 
 func NewOAuthServer(baseURL string) *OAuthServer {
@@ -226,13 +237,103 @@ func (s *OAuthServer) PairingCode() string {
 func (s *OAuthServer) RotatePairingCode() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.rotatePairingCodeLocked()
+	return s.pairingCode
+}
+
+// rotatePairingCodeLocked generates a new 6-digit pairing code and marks it
+// as freshly issued. Caller must hold s.mu.
+func (s *OAuthServer) rotatePairingCodeLocked() {
 	n, err := rand.Int(rand.Reader, big.NewInt(1_000_000))
 	if err != nil {
 		s.pairingCode = "000000"
-		return s.pairingCode
+	} else {
+		s.pairingCode = fmt.Sprintf("%06d", n.Int64())
 	}
-	s.pairingCode = fmt.Sprintf("%06d", n.Int64())
-	return s.pairingCode
+	s.pairingIssuedAt = time.Now()
+}
+
+// pairingBackoff returns the lockout duration for the given backoff level:
+// 1 -> 1m, 2 -> 2m, 3 -> 4m, 4+ -> 1h (max).
+func pairingBackoff(level int) time.Duration {
+	switch level {
+	case 1:
+		return time.Minute
+	case 2:
+		return 2 * time.Minute
+	case 3:
+		return 4 * time.Minute
+	default:
+		return pairingBackoffMax
+	}
+}
+
+// pairingLockout reports whether /authorize is currently locked due to
+// repeated pairing failures. If the lockout window has expired it clears the
+// guard state so retries are allowed again. Caller must hold s.mu.
+func (s *OAuthServer) pairingLockout() (locked bool, retryAfter time.Duration) {
+	if s.guardLockoutUntil.IsZero() {
+		return false, 0
+	}
+	if time.Now().Before(s.guardLockoutUntil) {
+		return true, time.Until(s.guardLockoutUntil)
+	}
+	// lockout window expired: reset guard
+	s.guardLockoutUntil = time.Time{}
+	s.guardFailCount = 0
+	s.guardBackoffLevel = 0
+	return false, 0
+}
+
+// recordPairingFailLocked increments the failure counter; on reaching the
+// threshold it rotates the code and locks /authorize with escalating backoff.
+// Caller must hold s.mu.
+func (s *OAuthServer) recordPairingFailLocked() {
+	s.guardFailCount++
+	if s.guardFailCount >= pairingMaxFails {
+		s.guardBackoffLevel++
+		if s.guardBackoffLevel > 4 {
+			s.guardBackoffLevel = 4
+		}
+		s.guardLockoutUntil = time.Now().Add(pairingBackoff(s.guardBackoffLevel))
+		s.rotatePairingCodeLocked()
+		s.saveLocked()
+	}
+}
+
+// recordPairingSuccessLocked resets the guard and rotates the code so the
+// just-used pairing code becomes single-use. Caller must hold s.mu.
+func (s *OAuthServer) recordPairingSuccessLocked() {
+	s.guardFailCount = 0
+	s.guardLockoutUntil = time.Time{}
+	s.guardBackoffLevel = 0
+	s.rotatePairingCodeLocked()
+	s.saveLocked()
+}
+
+// PairingGuardStatus exposes the current lockout state for the control plane.
+func (s *OAuthServer) PairingGuardStatus() (locked bool, retryAfter int, failCount int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	locked, ra := s.pairingLockout()
+	return locked, int(ra.Seconds()), s.guardFailCount
+}
+
+// clientPairedLocked reports whether the client has at least one issued
+// (access or refresh) token, i.e. it has completed pairing at least once.
+// Caller must hold s.mu.
+func (s *OAuthServer) clientPairedLocked(clientID string) bool {
+	for _, t := range s.tokens {
+		if t.ClientID == clientID {
+			return true
+		}
+	}
+	for _, t := range s.refreshTokens {
+		if t.ClientID == clientID {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *OAuthServer) ActiveClients() []oauthClient {
@@ -357,10 +458,25 @@ func (s *OAuthServer) handleRegister(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_redirect_uri"})
 		return
 	}
+	if len(req.RedirectURIs) > 5 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_redirect_uri", "error_description": "max 5 redirect_uris allowed"})
+		return
+	}
+	for _, ru := range req.RedirectURIs {
+		if err := validRedirectURI(ru); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_redirect_uri", "error_description": err.Error()})
+			return
+		}
+	}
 	name := strings.TrimSpace(req.ClientName)
 	if name == "" {
 		name = "MCP Client"
 	}
+	if len(name) > 64 {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_client_metadata", "error_description": "client_name too long (max 64 characters)"})
+		return
+	}
+
 	clientID := "cli_" + randomHex(12)
 	c := oauthClient{
 		ClientID:     clientID,
@@ -369,6 +485,27 @@ func (s *OAuthServer) handleRegister(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:    time.Now().Unix(),
 	}
 	s.mu.Lock()
+	// Max 20 registered clients: evict the oldest unpaired client to make room.
+	if len(s.clients) >= 20 {
+		var evict string
+		var oldest int64 = time.Now().Unix()
+		found := false
+		for id, cl := range s.clients {
+			if !s.clientPairedLocked(id) {
+				if !found || cl.CreatedAt < oldest {
+					evict = id
+					oldest = cl.CreatedAt
+					found = true
+				}
+			}
+		}
+		if !found {
+			s.mu.Unlock()
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too_many_clients", "error_description": "client limit reached; no unpaired client to evict"})
+			return
+		}
+		delete(s.clients, evict)
+	}
 	s.clients[clientID] = c
 	s.saveLocked()
 	s.mu.Unlock()
@@ -383,6 +520,33 @@ func (s *OAuthServer) handleRegister(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// validRedirectURI validates a DCR redirect URI against the pairing hardening
+// policy: reject javascript:/data:/file: schemes and fragments; allow http://
+// only for loopback (localhost/127.0.0.1/::1); https is always allowed.
+func validRedirectURI(uri string) error {
+	u, err := url.Parse(uri)
+	if err != nil || u.Scheme == "" {
+		return fmt.Errorf("invalid redirect_uri")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "javascript", "data", "file":
+		return fmt.Errorf("scheme %q not allowed", u.Scheme)
+	case "http":
+		host := strings.ToLower(u.Hostname())
+		if host != "localhost" && host != "127.0.0.1" && host != "::1" {
+			return fmt.Errorf("http:// allowed only for loopback, got %q", u.Hostname())
+		}
+	case "https":
+		// allowed for any host
+	default:
+		return fmt.Errorf("scheme %q not allowed", u.Scheme)
+	}
+	if u.Fragment != "" {
+		return fmt.Errorf("fragment not allowed in redirect_uri")
+	}
+	return nil
+}
+
 func (s *OAuthServer) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		q := r.URL.Query()
@@ -390,6 +554,21 @@ func (s *OAuthServer) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		redirectURI := q.Get("redirect_uri")
 		if !s.validClientRedirect(clientID, redirectURI) {
 			http.Error(w, "invalid client_id or redirect_uri", http.StatusBadRequest)
+			return
+		}
+		// Brute-force guard: reject locked /authorize attempts with 429 + Retry-After.
+		s.mu.Lock()
+		locked, retryAfter := s.pairingLockout()
+		s.mu.Unlock()
+		if locked {
+			w.Header().Set("Retry-After", fmt.Sprintf("%.0f", retryAfter.Seconds()))
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error":             "pairing_locked",
+				"error_description": "too many failed pairing attempts; try again later",
+				"retry_after":       int(retryAfter.Seconds()),
+			})
 			return
 		}
 		if q.Get("code_challenge_method") != "S256" || q.Get("code_challenge") == "" {
@@ -425,15 +604,47 @@ func (s *OAuthServer) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Brute-force guard: reject locked /authorize attempts with 429 + Retry-After.
+	now := time.Now()
 	s.mu.Lock()
+	locked, retryAfter := s.pairingLockout() // may clear an expired lockout
+	if locked {
+		s.mu.Unlock()
+		w.Header().Set("Retry-After", fmt.Sprintf("%.0f", retryAfter.Seconds()))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error":             "pairing_locked",
+			"error_description": "too many failed pairing attempts; try again later",
+			"retry_after":       int(retryAfter.Seconds()),
+		})
+		return
+	}
+	// Pairing code TTL: 10 minutes. Expired codes are rotated and rejected.
+	if now.Sub(s.pairingIssuedAt) > pairingCodeTTL {
+		s.rotatePairingCodeLocked()
+		s.saveLocked()
+		s.mu.Unlock()
+		w.WriteHeader(http.StatusForbidden)
+		s.renderConsent(w, clientID, redirectURI, state, scope, challenge, method, "Pairing code expired. A new code has been generated; refresh the consent page.")
+		return
+	}
 	expected := s.pairingCode
 	s.mu.Unlock()
 
 	if subtle.ConstantTimeCompare([]byte(codeInput), []byte(expected)) != 1 {
+		s.mu.Lock()
+		s.recordPairingFailLocked() // rotates code + locks after 5 fails
+		s.mu.Unlock()
 		w.WriteHeader(http.StatusForbidden)
 		s.renderConsent(w, clientID, redirectURI, state, scope, challenge, method, "Incorrect pairing code. Check the 6-digit code in BrowsAI on your phone.")
 		return
 	}
+
+	// Success: rotate code so it becomes single-use.
+	s.mu.Lock()
+	s.recordPairingSuccessLocked()
+	s.mu.Unlock()
 
 	issued := "code_" + randomHex(18)
 	s.mu.Lock()
@@ -604,6 +815,12 @@ func (s *OAuthServer) renderConsent(w http.ResponseWriter, clientID, redirectURI
 	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	// Security headers for the consent page (PR fix/pairing-oauth-hardening).
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	_, _ = fmt.Fprintf(w, `<!doctype html>
 <html lang="en">
 <head>
