@@ -1,0 +1,94 @@
+name: Release APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tsfunnel/go.mod
+
+      - name: Verify Go tests
+        working-directory: tsfunnel
+        run: |
+          go vet ./...
+          go test -race -v ./...
+
+      - name: Build fresh libtsfunnel.so (arm64)
+        working-directory: tsfunnel
+        run: |
+          VERSION=$(grep -oP 'versionName\s*=\s*"\K[^"]+' ../android-app/app/build.gradle.kts)
+          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -trimpath \
+            -ldflags="-s -w -X main.serverVersion=${VERSION}" \
+            -o ../android-app/app/src/main/jniLibs/arm64-v8a/libtsfunnel.so .
+          go version -m ../android-app/app/src/main/jniLibs/arm64-v8a/libtsfunnel.so
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0'
+
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.7'
+
+      - name: Decode release keystore (required)
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$ANDROID_KEYSTORE_BASE64" ] || [ -z "$ANDROID_KEYSTORE_PASSWORD" ]; then
+            echo "::error::Missing ANDROID_KEYSTORE_BASE64 or ANDROID_KEYSTORE_PASSWORD secrets."
+            echo "Run ./scripts/setup-github-signing.sh once from your laptop so all releases share one permanent signing key (required for in-place Obtainium updates)."
+            exit 1
+          fi
+          KS_PATH="${RUNNER_TEMP}/browsai-release.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KS_PATH"
+          echo "ANDROID_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+          echo "ANDROID_KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+          echo "ANDROID_KEY_ALIAS=${ANDROID_KEY_ALIAS:-browsai}" >> "$GITHUB_ENV"
+          echo "ANDROID_KEY_PASSWORD=${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
+
+      - name: Test and build release APK
+        run: gradle -p android-app testDebugUnitTest assembleRelease
+
+      - name: Verify signature and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "$TAG" != v* ]]; then
+            TAG="v$(grep -oP 'versionName\s*=\s*"\K[^"]+' android-app/app/build.gradle.kts)"
+          fi
+          APK_SRC="android-app/app/build/outputs/apk/release/app-release.apk"
+          APK_OUT="browsai-${TAG}.apk"
+          cp "$APK_SRC" "$APK_OUT"
+
+          APKSIGNER="${ANDROID_HOME}/build-tools/35.0.0/apksigner"
+          CERT_INFO=$("$APKSIGNER" verify --print-certs "$APK_OUT")
+          echo "$CERT_INFO"
+          SHA256=$(echo "$CERT_INFO" | awk '/SHA-256 digest:/{print $NF; exit}')
+          NOTES="BrowsAI ${TAG} (arm64-v8a)\n\nBuilt with fresh embedded \`libtsfunnel.so\`.\n\n**APK Signing Cert SHA-256:** \`${SHA256}\`\n\n> Upgrading from an ephemeral debug-signed build (\`<= v0.3.8\`) requires one final uninstall/reinstall; future releases signed with this keystore update in-place via Obtainium."
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_OUT" --clobber
+          else
+            gh release create "$TAG" "$APK_OUT" --title "BrowsAI ${TAG}" --notes "$(printf '%b' "$NOTES")"
+          fi

@@ -39,3 +39,8 @@ The traffic sandbox blocks loopback, private LAN, link-local, multicast, and res
 
 - **DNS rebinding:** a public domain whose DNS answer is re-pointed to a private IP after the initial policy check can bypass a URL-string-only guard. BrowsAI re-validates on every navigation, redirect, and subresource, but long-lived connections to a rebinding domain remain a residual risk.
 - **`*.nip.io` / wildcard DNS:** `*.nip.io` resolves arbitrary IP addresses through DNS. Because the guard decides on the URL host string at request time, a `*.nip.io` hostname that resolves to a private address is not blocked by hostname alone (the IP is resolved by the connection layer after the policy check). Treat `*.nip.io` and similar wildcard DNS services as untrusted for sensitive contexts.
+
+## Funnel Verification & Release Integrity
+
+- **External Funnel self-probe:** `TSRunner` never treats NetMap `CertDomains` as proof of live TLS. It checks cached X.509 validity via `LocalClient.CertStatus`, warms cold ACME certificates proactively, and probes `https://<dns>/.well-known/oauth-protected-resource` over public DNS (`1.1.1.1` / `8.8.8.8`) while rejecting private/CGNAT (`100.64.0.0/10`) targets so split-DNS or local hairpin routing cannot mask an unreachable Funnel.
+- **Consistent APK signing:** CI compiles a fresh `libtsfunnel.so` for `android-app` on every build (never trusting a stale committed binary), and `.github/workflows/release.yml` requires a persistent release keystore so Obtainium upgrades never silently fall back to ephemeral debug keys.
