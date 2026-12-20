@@ -12,9 +12,12 @@ import (
 
 const (
 	protocolVersion = "2025-03-26"
-	serverVersion   = "0.1.0"
 	rpcSecretHeader = "X-BrowsAI-Secret"
 )
+
+// serverVersion is injected at build time via -ldflags (e.g.
+// -X github.com/baliboyish/browsai/tsfunnel.serverVersion=0.3.7).
+var serverVersion = "0.1.0"
 
 type jsonRPCRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
@@ -61,7 +64,7 @@ func NewMCPServer(policy TrafficPolicy, rpcAddr, rpcSecret string, initRaw, tool
 		RPCAddr:   strings.TrimRight(rpcAddr, "/"),
 		RPCSecret: rpcSecret,
 		HTTPClient: &http.Client{
-			Timeout: 30 * time.Second,
+			Timeout: 45 * time.Second, // browser_wait bisa berjalan hingga 30s
 		},
 		InitJSON:  json.RawMessage(initRaw),
 		ToolsJSON: json.RawMessage(toolsRaw),
@@ -124,13 +127,33 @@ func (s *MCPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// JSON-RPC notification (tanpa id) tidak mendapat respons JSON-RPC;
+	// acknowledge dengan HTTP 202 Accepted tanpa body (MCP Streamable HTTP).
+	if len(req.ID) == 0 && strings.HasPrefix(req.Method, "notifications/") {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+
 	switch req.Method {
 	case "initialize":
 		var doc struct {
-			Result any `json:"result"`
+			Result json.RawMessage `json:"result"`
 		}
 		_ = json.Unmarshal(s.InitJSON, &doc)
-		writeRPC(w, jsonRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: doc.Result})
+		var result map[string]any
+		_ = json.Unmarshal(doc.Result, &result)
+		if info, ok := result["serverInfo"].(map[string]any); ok {
+			info["version"] = serverVersion // di-override -ldflags saat build
+		}
+		out, _ := json.Marshal(result)
+		writeRPC(w, jsonRPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  json.RawMessage(out),
+		})
+
+	case "ping":
+		writeRPC(w, jsonRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{}})
 
 	case "tools/list":
 		var doc struct {
@@ -239,6 +262,30 @@ func (s *MCPServer) handleToolCall(w http.ResponseWriter, r *http.Request, req j
 	var parsed any
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		parsed = map[string]any{"raw": string(body)}
+	}
+
+	// browser_screenshot: kembalikan MCP image content (type/mimeType/data)
+	// alih-alih base64 di dalam teks JSON.
+	if params.Name == "browser_screenshot" {
+		if sm, ok := parsed.(map[string]any); ok {
+			if outcome, _ := sm["outcome"].(string); outcome == "sent" {
+				writeRPC(w, jsonRPCResponse{
+					JSONRPC: "2.0",
+					ID:      req.ID,
+					Result: map[string]any{
+						"content": []map[string]any{
+							{
+								"type":     "image",
+								"mimeType": sm["mime_type"],
+								"data":     sm["data_base64"],
+							},
+						},
+						"isError": false,
+					},
+				})
+				return
+			}
+		}
 	}
 	writeToolResult(w, req.ID, parsed, resp.StatusCode >= 400)
 }

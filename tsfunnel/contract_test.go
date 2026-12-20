@@ -92,3 +92,79 @@ func TestMCPNavigateForwardsAllowedURLWithSecret(t *testing.T) {
 		t.Fatalf("expected sent outcome in response, got %s", rec.Body.String())
 	}
 }
+
+func TestMCPNotification202(t *testing.T) {
+	initRaw, toolsRaw := loadContract(t)
+	srv := NewMCPServer(DefaultTrafficPolicy(), "", "", initRaw, toolsRaw)
+
+	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(`{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}`))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted for notification, got %d", rec.Code)
+	}
+	if rec.Body.Len() != 0 {
+		t.Fatalf("expected no body for notification, got %q", rec.Body.String())
+	}
+}
+
+func TestMCPingPong(t *testing.T) {
+	initRaw, toolsRaw := loadContract(t)
+	srv := NewMCPServer(DefaultTrafficPolicy(), "", "", initRaw, toolsRaw)
+
+	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(`{"jsonrpc":"2.0","id":9,"method":"ping"}`))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for ping, got %d", rec.Code)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("ping response invalid JSON: %v", err)
+	}
+	if resp["jsonrpc"] != "2.0" {
+		t.Fatalf("expected jsonrpc 2.0, got %v", resp["jsonrpc"])
+	}
+	result, ok := resp["result"].(map[string]any)
+	if !ok || len(result) != 0 {
+		t.Fatalf("expected ping result {}, got %v", resp["result"])
+	}
+}
+
+func TestMCPBrowserScreenshotImageContent(t *testing.T) {
+	initRaw, toolsRaw := loadContract(t)
+	called := false
+	rpc := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"outcome":"sent","mime_type":"image/jpeg","data_base64":"abc123"}`))
+	}))
+	defer rpc.Close()
+
+	srv := NewMCPServer(DefaultTrafficPolicy(), rpc.URL, "", initRaw, toolsRaw)
+	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"browser_screenshot","arguments":{}}}`))
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+
+	if !called {
+		t.Fatal("expected RPC to be called for browser_screenshot")
+	}
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("response invalid JSON: %v", err)
+	}
+	result, _ := resp["result"].(map[string]any)
+	content, _ := result["content"].([]any)
+	if len(content) != 1 {
+		t.Fatalf("expected 1 content item, got %v", content)
+	}
+	item, _ := content[0].(map[string]any)
+	if item["type"] != "image" || item["mimeType"] != "image/jpeg" || item["data"] != "abc123" {
+		t.Fatalf("expected image content {type:image,mimeType:image/jpeg,data:abc123}, got %v", item)
+	}
+}
