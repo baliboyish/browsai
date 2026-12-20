@@ -45,13 +45,8 @@ object HostPolicy {
         return b
     }
 
-    private fun ipv6(text: String): BigInteger {
-        var bi = BigInteger.ZERO
-        for (segment in text.split(":")) {
-            bi = bi.shiftLeft(16).or(BigInteger.valueOf(segment.toInt(16).toLong() and 0xFFFF))
-        }
-        return bi
-    }
+    private fun ipv6(text: String): BigInteger =
+        ipv6BigInteger(text) ?: throw IllegalArgumentException("invalid IPv6 address: $text")
 
     /**
      * WHATWG-style IPv4 parser: decimal, octal (leading 0), hex (0x), and
@@ -73,8 +68,10 @@ object HostPolicy {
                 part.startsWith("0") && part.length > 1 -> 8
                 else -> 10
             }
-            val num = parseLong(part, base) ?: return null
-            nums.add(num and 0xFFFFFFFFL)
+            val digits = if (base == 16) part.substring(2) else part
+            if (digits.isEmpty()) return null
+            val num = parseLong(digits, base) ?: return null
+            nums.add(num)
         }
 
         return when (nums.size) {
@@ -102,7 +99,7 @@ object HostPolicy {
 
     private fun parseLong(text: String, base: Int): Long? {
         return try {
-            java.lang.Long.parseLong(text, base).toLong() and 0xFFFFFFFFL
+            java.lang.Long.parseLong(text, base)
         } catch (_: NumberFormatException) {
             null
         }
