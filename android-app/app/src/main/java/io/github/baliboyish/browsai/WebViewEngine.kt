@@ -24,10 +24,10 @@ class WebViewEngine(
     private val main = Handler(Looper.getMainLooper())
 
     override val currentUrl: String
-        get() = onMainSync { webView.url ?: "" }
+        get() = onMainSyncOrNull { webView.url ?: "" } ?: ""
 
     override val currentTitle: String
-        get() = onMainSync { webView.title ?: "" }
+        get() = onMainSyncOrNull { webView.title ?: "" } ?: ""
 
     override fun navigate(url: String): ActionOutcome {
         val blocked = trafficGuard.checkUrl(url)
@@ -39,14 +39,14 @@ class WebViewEngine(
     }
 
     override fun goBack(): ActionOutcome {
-        val canGo = onMainSync { webView.canGoBack() }
+        val canGo = onMainSyncOrNull { webView.canGoBack() } ?: false
         if (!canGo) return ActionOutcome("not_sent", "no_history", "No previous page in history.")
         main.post { webView.goBack() }
         return ActionOutcome("sent")
     }
 
     override fun goForward(): ActionOutcome {
-        val canGo = onMainSync { webView.canGoForward() }
+        val canGo = onMainSyncOrNull { webView.canGoForward() } ?: false
         if (!canGo) return ActionOutcome("not_sent", "no_history", "No forward page in history.")
         main.post { webView.goForward() }
         return ActionOutcome("sent")
@@ -89,15 +89,23 @@ class WebViewEngine(
     override fun type(ref: String, text: String, clear: Boolean, submit: Boolean, onResult: (ActionOutcome) -> Unit) {
         val safeRef = JSONObject.quote(ref)
         val safeText = JSONObject.quote(text)
+        val newValue = if (clear) safeText else "(el.value || '') + $safeText"
         val script = """
             (function() {
               const el = window.__browsaiRefs && window.__browsaiRefs[$safeRef];
               if (!el) return JSON.stringify({ outcome: 'not_sent', error_code: 'stale_ref', hint: 'Call browser_snapshot again.' });
               el.focus();
-              el.value = ${if (clear) "$safeText" else "(el.value || '') + $safeText"};
+              const proto = Object.getPrototypeOf(el);
+              const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
+              const setter = descriptor?.set;
+              if (setter) {
+                setter.call(el, $newValue);
+              } else {
+                el.value = $newValue;
+              }
               el.dispatchEvent(new Event('input', { bubbles: true }));
               el.dispatchEvent(new Event('change', { bubbles: true }));
-              if (${if (submit) "true" else "false"} && el.form) {
+              if ($submit && el.form) {
                 el.form.requestSubmit ? el.form.requestSubmit() : el.form.submit();
               }
               return JSON.stringify({ outcome: 'sent' });
@@ -139,10 +147,10 @@ class WebViewEngine(
     }
 
     fun captureScreenshotBase64(maxWidth: Int = 720, quality: Int = 75): String? {
-        return onMainSync {
+        return onMainSyncOrNull {
             val w = webView.width
             val h = webView.height
-            if (w <= 0 || h <= 0) return@onMainSync null
+            if (w <= 0 || h <= 0) return@onMainSyncOrNull null
             val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bitmap)
             webView.draw(canvas)
@@ -158,14 +166,18 @@ class WebViewEngine(
             val out = ByteArrayOutputStream()
             scaled.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(20, 95), out)
             scaled.recycle()
-            Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-        }
+            return@onMainSyncOrNull Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+        } ?: null
     }
 
-    private fun <T> onMainSync(block: () -> T): T {
+    /**
+     * Runs `block` on the main thread, returning its result, or `null` if the
+     * main thread does not respond within the timeout (no NPE / blocking hang).
+     */
+    private fun <T> onMainSyncOrNull(block: () -> T): T? {
         if (Looper.myLooper() == Looper.getMainLooper()) return block()
         val latch = CountDownLatch(1)
-        val ref = AtomicReference<T>()
+        val ref = AtomicReference<T?>()
         main.post {
             try {
                 ref.set(block())
@@ -173,8 +185,7 @@ class WebViewEngine(
                 latch.countDown()
             }
         }
-        latch.await(5, TimeUnit.SECONDS)
-        return ref.get()
+        return if (latch.await(5, TimeUnit.SECONDS)) ref.get() else null
     }
 
     private fun unescapeJsString(raw: String?): String {
