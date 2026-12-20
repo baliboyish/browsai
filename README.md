@@ -16,7 +16,7 @@ Public Funnel or Tailnet Only   (switchable in Settings)
         ▼
 Android phone — BrowsAI (io.github.baliboyish.browsai)
   ├── tsfunnel/ (Go)        MCP server + TrafficPolicy gate + Tailscale seam
-  │     └── 127.0.0.1:18787  sealed with per-launch X-BrowsAI-Secret
+  │     └── 127.0.0.1:19787  sealed with per-launch X-BrowsAI-Secret
   └── android-app/ (Kotlin) WebView + TrafficGuard + SnapshotJs + BridgeService
 ```
 
@@ -43,7 +43,7 @@ browsai/
 │   ├── main.go
 │   ├── mcp.go
 │   ├── oauth.go              # RFC 7591 DCR + PKCE S256 + 6-digit pairing consent page
-│   ├── control.go            # Sealed 127.0.0.1:18788 control API (pause/revoke/policy)
+│   ├── control.go            # Sealed 127.0.0.1:19788 control API (pause/revoke/policy)
 │   ├── traffic_policy.go
 │   ├── traffic_policy_test.go
 │   ├── oauth_test.go
@@ -54,7 +54,7 @@ browsai/
 │       ├── WebViewEngine.kt  # Main-thread WebView actions + JPEG screenshot capture
 │       ├── TrafficGuard.kt   # shouldInterceptRequest sandbox + request log
 │       ├── SnapshotJs.kt     # Compact DOM/ARIA snapshot + [ref] + password redaction
-│       ├── LocalRpcServer.kt # Sealed 127.0.0.1:18787 RPC + BridgeHub
+│       ├── LocalRpcServer.kt # Sealed 127.0.0.1:19787 RPC + BridgeHub
 │       ├── BridgeService.kt  # Foreground service supervising the bridge
 │       └── MainActivity.kt   # Home | Browser | Settings dark utility UI
 ├── .github/workflows/ci.yml  # Go vet + race tests
@@ -89,5 +89,5 @@ Paired clients persist across app restarts (tokens are stored as hashes on-devic
 
 ## Status
 
-- **Phase 1 & 1b (done):** MCP contract specs, Go MCP server + traffic sandbox + OAuth 2.0 (DCR, PKCE S256, 6-digit pairing consent) + sealed control plane, Kotlin `WebViewEngine` + `LocalRpcServer` + `Home | Browser | Settings` UI, GitHub Actions CI.
-- **Next (Phase 2):** Bundle `tailscale.com/tsnet` (`libtsfunnel.so`) for `Public Funnel` / `Tailnet Only` TLS directly on Android, add multi-tab support and `browser_wait`, and wire `BridgeService` to launch `libtsfunnel.so` with `ProcessBuilder`.
+- **v0.3.7 (current):** MCP contract specs, Go MCP server + traffic sandbox + OAuth 2.0 (DCR, PKCE S256, 6-digit pairing consent) + sealed control plane, Kotlin `WebViewEngine` + `LocalRpcServer` + `Home | Browser | Settings` UI, GitHub Actions CI, `tailscale.com/tsnet` bundled for `Public Funnel` / `Tailnet Only` TLS directly on Android.
+- **Next:** Multi-tab support, `browser_wait`, and wire `BridgeService` to launch `libtsfunnel.so` with `ProcessBuilder`.
