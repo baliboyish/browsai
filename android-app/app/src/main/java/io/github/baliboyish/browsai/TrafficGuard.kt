@@ -6,7 +6,6 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import java.io.ByteArrayInputStream
-import java.net.InetAddress
 import java.util.concurrent.CopyOnWriteArrayList
 
 data class TrafficLogEntry(
@@ -39,20 +38,17 @@ class TrafficGuard(
     }
 
     fun checkUrl(raw: String): String? {
+        // Scheme + loopback/private/reserved IP guard (pure Kotlin, no DNS lookup).
+        val reason = HostPolicy.checkUrl(raw)
+        if (reason != null) return reason
+
+        // Host for blocklist / allowlist (Uri.parse does not perform DNS lookup).
         val uri = try {
             Uri.parse(raw.trim())
         } catch (_: Exception) {
             return "traffic.blocked_scheme"
         }
-        val scheme = uri.scheme?.lowercase() ?: return "traffic.blocked_scheme"
-        if (scheme != "http" && scheme != "https") {
-            return "traffic.blocked_scheme"
-        }
-
         val host = uri.host?.lowercase()?.trimEnd('.') ?: return "traffic.blocked_scheme"
-        if (isPrivateOrInternalHost(host)) {
-            return "traffic.blocked_private_ip"
-        }
 
         if (blocklist.any { hostMatches(host, it) }) {
             return "traffic.blocked_domain"
@@ -99,36 +95,6 @@ class TrafficGuard(
         while (entries.size > maxLogEntries) {
             entries.removeAt(0)
         }
-    }
-
-    private fun isPrivateOrInternalHost(host: String): Boolean {
-        if (host == "localhost" || host.endsWith(".localhost") ||
-            host.endsWith(".local") || host.endsWith(".internal")
-        ) {
-            return true
-        }
-        val literal = host.trim('[', ']')
-        val addr = try {
-            if (literal.matches(Regex("^[0-9.]+$")) || literal.contains(':')) {
-                InetAddress.getByName(literal)
-            } else {
-                null
-            }
-        } catch (_: Exception) {
-            null
-        } ?: return false
-
-        val bytes = addr.address
-        if (bytes.size == 4) {
-            val b0 = bytes[0].toInt() and 0xFF
-            val b1 = bytes[1].toInt() and 0xFF
-            return b0 == 0 || b0 == 10 || b0 == 127 ||
-                (b0 == 169 && b1 == 254) ||
-                (b0 == 172 && b1 in 16..31) ||
-                (b0 == 192 && b1 == 168) ||
-                (b0 == 100 && b1 in 64..127) // CGNAT / Tailscale
-        }
-        return addr.isLoopbackAddress || addr.isLinkLocalAddress || addr.isSiteLocalAddress
     }
 
     private fun hostMatches(host: String, pattern: String): Boolean {

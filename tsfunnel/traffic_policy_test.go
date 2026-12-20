@@ -1,6 +1,11 @@
 package main
 
-import "testing"
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+)
 
 func TestTrafficPolicyDefaultOpenWithGuard(t *testing.T) {
 	p := DefaultTrafficPolicy()
@@ -87,4 +92,33 @@ func indexString(s, sub string) int {
 		}
 	}
 	return -1
+}
+
+func TestSharedTrafficVectors(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "contract", "traffic-vectors.json"))
+	if err != nil {
+		t.Fatalf("read traffic-vectors.json: %v", err)
+	}
+	var doc struct {
+		Vectors []struct {
+			URL      string `json:"url"`
+			Allowed  bool   `json:"allowed"`
+			Category string `json:"category"`
+		} `json:"vectors"`
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatalf("parse traffic-vectors.json: %v", err)
+	}
+	if len(doc.Vectors) == 0 {
+		t.Fatal("traffic-vectors.json contains no vectors")
+	}
+	p := DefaultTrafficPolicy()
+	for _, v := range doc.Vectors {
+		t.Run(v.Category, func(t *testing.T) {
+			got := p.CheckURL(v.URL)
+			if got.Allowed != v.Allowed {
+				t.Fatalf("CheckURL(%q) = allowed=%v code=%q, want allowed=%v (category: %s)", v.URL, got.Allowed, got.Code, v.Allowed, v.Category)
+			}
+		})
+	}
 }
