@@ -75,7 +75,7 @@ class TrafficGuard(
                 "text/plain",
                 "utf-8",
                 403,
-                "Blocked by BrowsAI Traffic Sandbox",
+                "Blocked by Aibrows Traffic Sandbox",
                 emptyMap(),
                 ByteArrayInputStream("Blocked: $reason".toByteArray()),
             )

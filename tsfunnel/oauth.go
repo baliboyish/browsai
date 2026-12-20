@@ -637,7 +637,7 @@ func (s *OAuthServer) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		s.recordPairingFailLocked() // rotates code + locks after 5 fails
 		s.mu.Unlock()
 		w.WriteHeader(http.StatusForbidden)
-		s.renderConsent(w, clientID, redirectURI, state, scope, challenge, method, "Incorrect pairing code. Check the 6-digit code in BrowsAI on your phone.")
+		s.renderConsent(w, clientID, redirectURI, state, scope, challenge, method, "Incorrect pairing code. Check the 6-digit code in Aibrows on your phone.")
 		return
 	}
 
@@ -825,7 +825,7 @@ func (s *OAuthServer) renderConsent(w http.ResponseWriter, clientID, redirectURI
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>BrowsAI — Approve agent</title>
+<title>Aibrows — Approve agent</title>
 <style>
   body{margin:0;background:#141619;color:#F1F3F5;font-family:system-ui,-apple-system,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center;padding:16px}
   .card{background:#1C2026;border:1px solid #2A3038;border-radius:16px;max-width:400px;width:100%%;padding:24px}
@@ -843,11 +843,11 @@ func (s *OAuthServer) renderConsent(w http.ResponseWriter, clientID, redirectURI
 </head>
 <body>
   <form class="card" method="post" action="/authorize">
-    <h1>Connect to BrowsAI</h1>
+    <h1>Connect to Aibrows</h1>
     <p><strong>%s</strong> wants to access your isolated phone browser through the MCP traffic sandbox.</p>
     <div class="meta">Scopes: <strong>%s</strong><br>No Android Accessibility access is granted.</div>
     %s
-    <label for="code">Enter the 6-digit pairing code shown in BrowsAI</label>
+    <label for="code">Enter the 6-digit pairing code shown in Aibrows</label>
     <input id="code" name="pairing_code" type="text" inputmode="numeric" maxlength="6" pattern="[0-9]{6}" autocomplete="one-time-code" required autofocus>
     <input type="hidden" name="client_id" value="%s">
     <input type="hidden" name="redirect_uri" value="%s">

@@ -11,6 +11,10 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.SweepGradient
 import android.graphics.Typeface
+import android.text.Spannable
+import android.text.SpannableStringBuilder
+import android.text.TextPaint
+import android.text.style.MetricAffectingSpan
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
@@ -83,7 +87,7 @@ internal class WelcomeScreenView(
             gravity = Gravity.CENTER_VERTICAL
         }
         val title = TextView(context).apply {
-            text = "BrowsAI"
+            text = aibrowsWordmark(dp(2))
             textSize = 21f
             setTextColor(Color.WHITE)
             setTypeface(null, Typeface.BOLD)
@@ -171,7 +175,7 @@ internal class WelcomeScreenView(
         }
         liquidOrbView = LiquidOrbView(context).apply {
             layoutParams = LinearLayout.LayoutParams(dp(224), dp(224))
-            contentDescription = "Liquid glass BrowsAI lens. Tap or swipe up to enter."
+            contentDescription = "Liquid glass Aibrows lens. Tap or swipe up to enter."
             isFocusable = true
             setOnTouchListener(OrbTouchListener(context, this, onEnter))
             setOnClickListener { onEnter() }
@@ -204,7 +208,7 @@ internal class WelcomeScreenView(
             background = rounded(Color.rgb(34, 197, 94), Color.rgb(52, 211, 153), dp(18).toFloat())
             minHeight = dp(52)
             setOnClickListener { onEnter() }
-            contentDescription = "Enter BrowsAI"
+            contentDescription = "Enter Aibrows"
         }
         actions.addView(enter, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         val quickPair = Button(context).apply {
@@ -262,6 +266,28 @@ internal class WelcomeScreenView(
     }
 
     private fun dp(value: Int): Int = (value * density).toInt()
+
+    private fun aibrowsWordmark(shiftPx: Int): CharSequence {
+        val sb = SpannableStringBuilder("Aibrows")
+        sb.setSpan(
+            object : MetricAffectingSpan() {
+                override fun updateDrawState(tp: TextPaint) {
+                    tp.baselineShift -= shiftPx
+                    tp.textSkewX = -0.12f
+                    tp.color = Color.rgb(52, 211, 153)
+                }
+
+                override fun updateMeasureState(tp: TextPaint) {
+                    tp.baselineShift -= shiftPx
+                    tp.textSkewX = -0.12f
+                }
+            },
+            5,
+            6,
+            Spannable.SPAN_EXCLUSIVE_EXCLUSIVE,
+        )
+        return sb
+    }
 
     private fun rounded(fill: Int, stroke: Int, radius: Float) = android.graphics.drawable.GradientDrawable().apply {
         shape = android.graphics.drawable.GradientDrawable.RECTANGLE
@@ -385,6 +411,17 @@ internal class WelcomeScreenView(
             logo.color = 0xFF34D399.toInt()
             logo.strokeWidth = 2f * density
             canvas.drawPath(eye, logo)
+            // Subtle raised eyebrow arc above the lens (Aibrows signature).
+            val brow = Path().apply {
+                moveTo(cx - r * 0.28f, cy - r * 0.27f)
+                cubicTo(cx - r * 0.06f, cy - r * 0.44f, cx + r * 0.20f, cy - r * 0.45f, cx + r * 0.36f, cy - r * 0.29f)
+            }
+            logo.style = Paint.Style.STROKE
+            logo.strokeCap = Paint.Cap.ROUND
+            logo.color = 0xCC38BDF8.toInt()
+            logo.strokeWidth = 2.0f * density
+            canvas.drawPath(brow, logo)
+
             logo.style = Paint.Style.FILL
             logo.color = 0xFF22C55E.toInt()
             canvas.drawCircle(cx, cy, r * 0.118f, logo)
