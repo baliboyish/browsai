@@ -41,6 +41,7 @@ func (c *ControlServer) withSecret(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (c *ControlServer) handleStatus(w http.ResponseWriter, r *http.Request) {
+	pgLocked, pgRetryAfter, pgFailCount := c.OAuth.PairingGuardStatus()
 	resp := map[string]any{
 		"mode":         c.Mode,
 		"paused":       c.MCP.IsPaused(),
@@ -49,6 +50,11 @@ func (c *ControlServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"policy_mode":  c.MCP.GetPolicy().Mode,
 		"blocklist":    c.MCP.GetPolicy().Blocklist,
 		"allowlist":    c.MCP.GetPolicy().Allowlist,
+		"pairing_guard": map[string]any{
+			"locked":      pgLocked,
+			"retry_after": pgRetryAfter,
+			"fail_count":  pgFailCount,
+		},
 	}
 	if c.TS != nil {
 		st := c.TS.Status()

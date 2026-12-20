@@ -7,6 +7,7 @@ import java.io.BufferedOutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -112,7 +113,7 @@ class LocalRpcServer(
                 writeHttp(output, 404, JSONObject().put("error", "not_found").toString())
                 return
             }
-            if (headers["x-browsai-secret"] != secret) {
+            if (!MessageDigest.isEqual((headers["x-browsai-secret"] ?: "").toByteArray(Charsets.UTF_8), secret.toByteArray(Charsets.UTF_8))) {
                 writeHttp(output, 403, JSONObject().put("error", "forbidden").toString())
                 return
             }

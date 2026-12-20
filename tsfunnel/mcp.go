@@ -102,13 +102,16 @@ func (s *MCPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	var tokenScope string
 	if s.OAuth != nil {
-		if _, ok := s.OAuth.ValidateBearer(r.Header.Get("Authorization")); !ok {
+		tok, ok := s.OAuth.ValidateBearer(r.Header.Get("Authorization"))
+		if !ok {
 			metaURL := s.OAuth.baseURLFor(r) + "/.well-known/oauth-protected-resource"
 			w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+metaURL+`"`)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
 		}
+		tokenScope = tok.Scope
 	}
 
 	var req jsonRPCRequest
@@ -137,7 +140,7 @@ func (s *MCPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeRPC(w, jsonRPCResponse{JSONRPC: "2.0", ID: req.ID, Result: doc.Result})
 
 	case "tools/call":
-		s.handleToolCall(w, r, req)
+		s.handleToolCall(w, r, req, tokenScope)
 
 	default:
 		writeRPC(w, jsonRPCResponse{
@@ -148,7 +151,7 @@ func (s *MCPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *MCPServer) handleToolCall(w http.ResponseWriter, r *http.Request, req jsonRPCRequest) {
+func (s *MCPServer) handleToolCall(w http.ResponseWriter, r *http.Request, req jsonRPCRequest, tokenScope string) {
 	var params toolCallParams
 	if err := json.Unmarshal(req.Params, &params); err != nil || params.Name == "" {
 		writeRPC(w, jsonRPCResponse{
@@ -157,6 +160,20 @@ func (s *MCPServer) handleToolCall(w http.ResponseWriter, r *http.Request, req j
 			Error:   &jsonRPCError{Code: -32602, Message: "invalid tools/call params"},
 		})
 		return
+	}
+
+	// OAuth scope enforcement: read-only tools need browser:read;
+	// everything else needs browser:control. Hanya diterapkan ketika OAuth
+	// aktif (s.OAuth != nil); mode tanpa OAuth melewati semua alat.
+	if s.OAuth != nil {
+		if required := requiredScopeForTool(params.Name, params.Arguments); required != "" && !scopeContains(tokenScope, required) {
+			writeRPC(w, jsonRPCResponse{
+				JSONRPC: "2.0",
+				ID:      req.ID,
+				Error:   &jsonRPCError{Code: -32603, Message: "insufficient_scope: " + required},
+			})
+			return
+		}
 	}
 
 	if s.IsPaused() && params.Name != "browser_status" {
@@ -243,4 +260,37 @@ func writeToolResult(w http.ResponseWriter, id json.RawMessage, payload any, isE
 func writeRPC(w http.ResponseWriter, resp jsonRPCResponse) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// requiredScopeForTool returns the OAuth scope required to invoke a tool:
+// read-only tools need browser:read, everything else needs browser:control.
+func requiredScopeForTool(name string, args map[string]any) string {
+	readOnly := map[string]bool{
+		"browser_status":      true,
+		"browser_snapshot":    true,
+		"browser_screenshot":  true,
+		"browser_network_log": true,
+		"browser_console_log": true,
+		"browser_wait":        true,
+	}
+	if readOnly[name] {
+		return "browser:read"
+	}
+	if name == "browser_tabs" {
+		if action, _ := args["action"].(string); action == "" || action == "list" {
+			return "browser:read"
+		}
+		return "browser:control"
+	}
+	return "browser:control"
+}
+
+// scopeContains reports whether the space-separated scope string includes required.
+func scopeContains(scope, required string) bool {
+	for _, s := range strings.Fields(scope) {
+		if s == required {
+			return true
+		}
+	}
+	return false
 }
