@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -43,16 +44,23 @@ type Decision struct {
 
 var (
 	privatePrefixes = mustPrefixes(
-		"127.0.0.0/8",
-		"10.0.0.0/8",
-		"172.16.0.0/12",
-		"192.168.0.0/16",
-		"169.254.0.0/16",
-		"100.64.0.0/10", // CGNAT / Tailscale
 		"0.0.0.0/8",
+		"10.0.0.0/8",
+		"127.0.0.0/8", // loopback
+		"169.254.0.0/16", // link-local
+		"172.16.0.0/12",
+		"192.0.0.0/24", // IANA reserved
+		"192.168.0.0/16",
+		"198.18.0.0/15", // benchmark testing
+		"100.64.0.0/10", // CGNAT / Tailscale
+		"224.0.0.0/4",   // multicast
+		"240.0.0.0/4",   // reserved
+		"255.255.255.255/32", // limited broadcast
 		"::1/128",
-		"fc00::/7",
-		"fe80::/10",
+		"::/128",        // IPv6 unspecified
+		"64:ff9b::/96",  // IPv4-IPv6 translation
+		"fc00::/7",      // unique local
+		"fe80::/10",     // link local
 	)
 
 	redactedQueryKeys = map[string]struct{}{
@@ -153,12 +161,84 @@ func (p TrafficPolicy) CheckURL(raw string) Decision {
 	return Decision{Allowed: true}
 }
 
+// canonicalIPv4 parses an IPv4 literal in WHATWG URL style: decimal,
+// octal (leading 0), hex (0x), and 1-4 abbreviated parts where the final
+// 1-3 octets are a dword. Returns the canonical 4-byte IP and true, or
+// false if the input is not a valid IPv4 literal.
+func canonicalIPv4(host string) (net.IP, bool) {
+	parts := strings.Split(host, ".")
+	// WHATWG: a trailing empty part (e.g. "127.0.0.1.") is dropped.
+	if len(parts) > 1 && parts[len(parts)-1] == "" {
+		parts = parts[:len(parts)-1]
+	}
+	if len(parts) < 1 || len(parts) > 4 {
+		return nil, false
+	}
+	nums := make([]uint32, 0, len(parts))
+	for _, part := range parts {
+		if part == "" {
+			return nil, false
+		}
+		base := 10
+		switch {
+		case strings.HasPrefix(part, "0x") || strings.HasPrefix(part, "0X"):
+			base = 16
+			part = part[2:]
+		case len(part) > 1 && part[0] == '0':
+			base = 8
+		}
+		n, err := strconv.ParseUint(part, base, 32)
+		if err != nil {
+			return nil, false
+		}
+		nums = append(nums, uint32(n))
+	}
+	var ip uint32
+	switch len(nums) {
+	case 1:
+		ip = nums[0]
+	case 2:
+		if nums[0] > 0xff || nums[1] > 0xffffff {
+			return nil, false
+		}
+		ip = (nums[0] << 24) | (nums[1] & 0xffffff)
+	case 3:
+		if nums[0] > 0xff || nums[1] > 0xff || nums[2] > 0xffff {
+			return nil, false
+		}
+		ip = (nums[0] << 24) | (nums[1] << 16) | (nums[2] & 0xffff)
+	case 4:
+		for _, n := range nums {
+			if n > 0xff {
+				return nil, false
+			}
+		}
+		ip = (nums[0] << 24) | (nums[1] << 16) | (nums[2] << 8) | nums[3]
+	}
+	return net.IPv4(byte(ip>>24), byte(ip>>16), byte(ip>>8), byte(ip)), true
+}
+
 func isBlockedHost(host string) bool {
 	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") ||
 		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
 		return true
 	}
 
+	// Canonical IPv4 (WHATWG-style): catches decimal/octal/hex and
+	// abbreviated forms (e.g. 0x7f.1, 0177.0.0.1, 2130706433) before any
+	// prefix match, so obfuscated loopback/private addresses cannot bypass
+	// the guard.
+	if ip, ok := canonicalIPv4(host); ok {
+		addr, _ := netip.AddrFromSlice(ip.To4())
+		for _, prefix := range privatePrefixes {
+			if prefix.Contains(addr) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// IPv6 (incl. IPv4-mapped ::ffff:a.b.c.d, which netip unmaps to IPv4)
 	if addr, err := netip.ParseAddr(host); err == nil {
 		addr = addr.Unmap()
 		for _, prefix := range privatePrefixes {
