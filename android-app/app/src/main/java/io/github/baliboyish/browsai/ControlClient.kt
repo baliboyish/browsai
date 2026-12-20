@@ -20,6 +20,8 @@ object ControlClient {
 
     fun rotateCode(): JSONObject? = request("POST", "/control/rotate-code", "{}")
 
+    fun recheckFunnel(): JSONObject? = request("POST", "/control/recheck-funnel", "{}")
+
     fun setPolicy(mode: String, blocklist: Collection<String>): JSONObject? {
         val arr = JSONArray()
         blocklist.forEach { arr.put(it) }

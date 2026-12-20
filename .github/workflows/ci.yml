@@ -21,23 +21,42 @@ jobs:
 
   android-so:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: tsfunnel
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version-file: tsfunnel/go.mod
-      # Compile the GOOS=android variant (netmon_android.go etc.), which the
-      # linux go-tests job never type-checks.
-      - run: GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -o /tmp/libtsfunnel.so .
-      - run: go version -m /tmp/libtsfunnel.so
+      - id: ver
+        run: |
+          VERSION=$(grep -oP 'versionName\s*=\s*"\K[^"]+' android-app/app/build.gradle.kts)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "VERSION=$VERSION"
+      # Compile the GOOS=android variant (netmon_android.go, cert_android.go)
+      # with serverVersion injected and pass the fresh binary to android-app.
+      - working-directory: tsfunnel
+        run: |
+          GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build -trimpath \
+            -ldflags="-s -w -X main.serverVersion=${{ steps.ver.outputs.version }}" \
+            -o /tmp/libtsfunnel.so .
+          go version -m /tmp/libtsfunnel.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libtsfunnel-arm64
+          path: /tmp/libtsfunnel.so
+          if-no-files-found: error
+          retention-days: 1
 
   android-app:
+    needs: [android-so]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: libtsfunnel-arm64
+          path: android-app/app/src/main/jniLibs/arm64-v8a
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -48,11 +67,30 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: '8.7'
+      - name: Configure release keystore if present
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ]; then
+            KS_PATH="${RUNNER_TEMP}/browsai-release.jks"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KS_PATH"
+            echo "ANDROID_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+            echo "ANDROID_KEYSTORE_PASSWORD=$ANDROID_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_ALIAS=${ANDROID_KEY_ALIAS:-browsai}" >> "$GITHUB_ENV"
+            echo "ANDROID_KEY_PASSWORD=${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}" >> "$GITHUB_ENV"
+            echo "BROWSAI_SIGN_DEBUG_WITH_RELEASE=1" >> "$GITHUB_ENV"
+            echo "Signing CI APK with configured repository release keystore."
+          else
+            echo "::notice::ANDROID_KEYSTORE_BASE64 not set; CI APK uses ephemeral debug signing. Run ./scripts/setup-github-signing.sh for consistent Obtainium updates."
+          fi
       - name: Test and build Android app
         run: gradle -p android-app testDebugUnitTest assembleDebug
       - uses: actions/upload-artifact@v4
         with:
-          name: browsai-v0.3.8-debug-apk
+          name: browsai-v${{ needs.android-so.outputs.version }}-debug-apk
           path: android-app/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 7

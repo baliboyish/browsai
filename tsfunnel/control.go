@@ -24,6 +24,7 @@ func (c *ControlServer) Handler() http.Handler {
 	mux.HandleFunc("/control/revoke-all", c.withSecret(c.handleRevokeAll))
 	mux.HandleFunc("/control/rotate-code", c.withSecret(c.handleRotateCode))
 	mux.HandleFunc("/control/policy", c.withSecret(c.handlePolicy))
+	mux.HandleFunc("/control/recheck-funnel", c.withSecret(c.handleRecheckFunnel))
 	return mux
 }
 
@@ -64,10 +65,26 @@ func (c *ControlServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		resp["mcp_url"] = st.MCPURL
 		resp["ts_error"] = st.Error
 		resp["tls_ready"] = st.TLSReady
+		resp["cert_valid"] = st.CertValid
+		resp["cert_warming"] = st.CertWarming
 		resp["cert_domains"] = st.CertDomains
 		resp["funnel_tls_error"] = st.TLSError
+		resp["funnel_ready"] = st.FunnelReady
+		resp["funnel_probe_at"] = st.FunnelProbeAt
+		resp["funnel_probe_error"] = st.FunnelProbeError
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (c *ControlServer) handleRecheckFunnel(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if c.TS != nil {
+		c.TS.TriggerFunnelProbe()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"triggered": true})
 }
 
 func (c *ControlServer) handlePause(w http.ResponseWriter, r *http.Request) {

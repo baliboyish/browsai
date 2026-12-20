@@ -87,7 +87,25 @@ BROWSAI_MODE=local BROWSAI_LISTEN_ADDR=127.0.0.1:8787 go run .
 
 Paired clients persist across app restarts (tokens are stored as hashes on-device). Access tokens last 30 days and are renewed by a rotating 90-day refresh token where the client supports it, so pairing is normally a one-time step per client. Tap **Revoke All** in the app to cut access instantly.
 
+## First-Time Funnel Setup
+
+When a brand-new node joins your tailnet in **Public Funnel** mode, Let's Encrypt must issue its first certificate via ACME `dns-01` and Funnel ingress must propagate. This typically takes **1–5 minutes**:
+
+- **`TLS WAIT` (`Preparing TLS certificate…`)** — BrowsAI is proactively requesting the Let's Encrypt certificate in the background. Keep BrowsAI open and **avoid toggling network mode** during this step (restarting the bridge cancels the in-flight ACME order).
+- **`FUNNEL WAIT` (`Preparing Public Funnel…`)** — the local TLS certificate is valid on disk; BrowsAI is probing `https://<node>/.well-known/oauth-protected-resource` over public DNS (`1.1.1.1` / `8.8.8.8`) to verify reachability.
+- **`LIVE · Public Funnel` (`FUNNEL OK`)** — both TLS and external public Funnel ingress have been verified. If another VPN on the phone later blocks inbound Funnel traffic, the banner automatically drops to **`FUNNEL WARN`**.
+
+## APK Signing & Obtainium Updates
+
+All releases published by `.github/workflows/release.yml` use a single permanent release keystore stored in GitHub Actions Secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`). Run once on your laptop to align local Gradle builds and GitHub Releases:
+
+```bash
+./scripts/setup-github-signing.sh
+```
+
+> Migrating from an ephemeral debug-signed build (`<= v0.3.8`) requires one final uninstall/reinstall; every release signed with the permanent keystore updates in-place via Obtainium without losing pairing or WebView sessions.
+
 ## Status
 
-- **v0.3.7 (current):** MCP contract specs, Go MCP server + traffic sandbox + OAuth 2.0 (DCR, PKCE S256, 6-digit pairing consent) + sealed control plane, Kotlin `WebViewEngine` + `LocalRpcServer` + `Home | Browser | Settings` UI, GitHub Actions CI, `tailscale.com/tsnet` bundled for `Public Funnel` / `Tailnet Only` TLS directly on Android.
-- **Next:** Multi-tab support, `browser_wait`, and wire `BridgeService` to launch `libtsfunnel.so` with `ProcessBuilder`.
+- **v0.3.9 (current):** MCP contract specs, Go MCP server (OAuth hardening, scopes, ping/notifications, image screenshots, SSRF canonicalization) + `tailscale.com/tsnet` (`libtsfunnel.so`) with proactive ACME cert warm-up, real `CertStatus`, and public Funnel self-probe + Settings recovery controls (**Re-verify Funnel**, **Reset Tailscale Node**) + CI fresh `.so` packaging + deterministic release signing workflow.
+- **Next:** Multi-tab support, `browser_read` (Readability extraction), `browser_press_key`/`browser_select`, and policy persistence across restarts.

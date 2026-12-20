@@ -42,10 +42,12 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import java.io.File
 import java.util.concurrent.Executors
 
 /**
@@ -149,8 +151,13 @@ class MainActivity : AppCompatActivity() {
 
     private var currentAuthUrl: String = ""
     private var currentMcpUrl: String = ""
+    private var currentTsError = ""
     private var currentTlsReady = false
+    private var currentCertWarming = false
     private var currentTlsError = ""
+    private var currentFunnelReady = false
+    private var currentFunnelProbeError = ""
+    private var everFunnelReady = false
 
     private val pollTask = object : Runnable {
         override fun run() {
@@ -250,9 +257,9 @@ class MainActivity : AppCompatActivity() {
         welcomeScreen = WelcomeScreenView(
             context = this,
             version = try {
-                packageManager.getPackageInfo(packageName, 0).versionName ?: "0.3.7"
+                packageManager.getPackageInfo(packageName, 0).versionName ?: "0.3.9"
             } catch (_: Exception) {
-                "0.3.7"
+                "0.3.9"
             },
             onEnter = { dismissWelcomeScreen() },
             onQuickPair = { quickPairFromWelcome() },
@@ -345,8 +352,55 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun restartBridgeService() {
+        currentTlsReady = false
+        currentTlsError = ""
+        currentTsError = ""
+        currentCertWarming = false
+        currentFunnelReady = false
+        currentFunnelProbeError = ""
+        everFunnelReady = false
         stopService(Intent(this, BridgeService::class.java))
         mainHandler.postDelayed({ startBridgeService() }, 300)
+    }
+
+    private fun confirmResetTailscaleNode() {
+        AlertDialog.Builder(this)
+            .setTitle("Reset Tailscale Node?")
+            .setMessage(
+                "This clears local Tailscale node keys (tsnet-state) so you can register a fresh node.\n\n" +
+                    "Your paired AI agents (oauth-clients.json), Browser cookies/logins, and domain blocklist are kept intact.",
+            )
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Reset") { _, _ -> resetTailscaleNodeState() }
+            .show()
+    }
+
+    private fun resetTailscaleNodeState() {
+        stopService(Intent(this, BridgeService::class.java))
+        currentAuthUrl = ""
+        currentMcpUrl = ""
+        currentTlsReady = false
+        currentTlsError = ""
+        currentTsError = ""
+        currentCertWarming = false
+        currentFunnelReady = false
+        currentFunnelProbeError = ""
+        everFunnelReady = false
+        bgExec.execute {
+            val stateDir = File(filesDir, "tsnet-state")
+            if (stateDir.exists()) {
+                stateDir.listFiles()?.forEach { f ->
+                    if (f.name != "oauth-clients.json") {
+                        f.deleteRecursively()
+                    }
+                }
+            }
+            mainHandler.postDelayed({
+                startBridgeService()
+                updateStatusBanner("Starting")
+                Toast.makeText(this, "Tailscale node state reset — sign in again on Home", Toast.LENGTH_LONG).show()
+            }, 400)
+        }
     }
 
     private fun applyControlStatus(st: org.json.JSONObject) {
@@ -356,15 +410,30 @@ class MainActivity : AppCompatActivity() {
         val pairing = st.optString("pairing_code", "------")
         val tsError = st.optString("ts_error", "")
         val tlsReady = st.optBoolean("tls_ready", false)
+        val certWarming = st.optBoolean("cert_warming", false)
         val tlsError = st.optString("funnel_tls_error", "")
+        val funnelMode = BridgeHub.networkMode == "funnel"
+        val funnelReady = if (st.has("funnel_ready")) {
+            st.optBoolean("funnel_ready", false)
+        } else {
+            !funnelMode && tlsReady
+        }
+        val funnelProbeError = st.optString("funnel_probe_error", "")
         val paused = st.optBoolean("paused", BridgeHub.paused)
         val clients = st.optJSONArray("clients")?.length() ?: 0
 
         BridgeHub.paused = paused
         currentAuthUrl = authUrl
         currentMcpUrl = mcpUrl
+        currentTsError = tsError
         currentTlsReady = tlsReady
+        currentCertWarming = certWarming
         currentTlsError = tlsError
+        currentFunnelReady = funnelReady
+        currentFunnelProbeError = funnelProbeError
+        if (funnelMode && funnelReady) {
+            everFunnelReady = true
+        }
 
         val prevCode = cachedPairingCode
         cachedPairingCode = pairing
@@ -377,8 +446,20 @@ class MainActivity : AppCompatActivity() {
                     append("\n")
                     val reason = tsError.ifEmpty { tlsError }
                     append(
-                        if (reason.isNotEmpty()) "TLS not ready: $reason"
-                        else "Funnel TLS cert not ready yet",
+                        when {
+                            reason.isNotEmpty() -> "TLS not ready: $reason"
+                            certWarming -> "Preparing Let's Encrypt cert (~1–5 min on new node)…"
+                            else -> "Tailscale TLS cert not ready yet"
+                        },
+                    )
+                } else if (funnelMode && !funnelReady) {
+                    append("\n")
+                    append(
+                        when {
+                            funnelProbeError.isNotEmpty() -> "Funnel check: $funnelProbeError"
+                            everFunnelReady -> "Public Funnel unreachable — disable other VPNs or tap Refresh"
+                            else -> "Verifying Public Funnel from outside…"
+                        },
                     )
                 }
             }
@@ -393,24 +474,31 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateTlsBadge(backendState: String, tlsReady: Boolean, tlsError: String) {
+        val funnelMode = BridgeHub.networkMode == "funnel"
         when {
-            tlsReady -> {
-                tlsBadge.visibility = View.VISIBLE
-                tlsBadge.text = "TLS OK"
-                tlsBadge.setTextColor(colGreenText)
-                tlsBadge.background = roundRect(colGreenSurface, colGreenStroke, 999)
-            }
             tlsError.isNotEmpty() -> {
                 tlsBadge.visibility = View.VISIBLE
                 tlsBadge.text = "TLS ERROR"
                 tlsBadge.setTextColor(colRed)
                 tlsBadge.background = roundRect(colDangerSurface, colDangerStroke, 999)
             }
-            backendState == "Running" -> {
+            backendState == "Running" && !tlsReady -> {
                 tlsBadge.visibility = View.VISIBLE
                 tlsBadge.text = "TLS …"
                 tlsBadge.setTextColor(colAmberText)
                 tlsBadge.background = roundRect(colAmberSurface, colAmberStroke, 999)
+            }
+            backendState == "Running" && tlsReady && funnelMode && !currentFunnelReady -> {
+                tlsBadge.visibility = View.VISIBLE
+                tlsBadge.text = if (everFunnelReady) "FUNNEL WARN" else "FUNNEL …"
+                tlsBadge.setTextColor(colAmberText)
+                tlsBadge.background = roundRect(colAmberSurface, colAmberStroke, 999)
+            }
+            tlsReady -> {
+                tlsBadge.visibility = View.VISIBLE
+                tlsBadge.text = if (funnelMode) "FUNNEL OK" else "TLS OK"
+                tlsBadge.setTextColor(colGreenText)
+                tlsBadge.background = roundRect(colGreenSurface, colGreenStroke, 999)
             }
             else -> tlsBadge.visibility = View.GONE
         }
@@ -484,7 +572,7 @@ class MainActivity : AppCompatActivity() {
         val version = try {
             packageManager.getPackageInfo(packageName, 0).versionName
         } catch (_: Exception) {
-            "0.3.7"
+            "0.3.9"
         }
         val versionChip = TextView(this).apply {
             text = "v$version"
@@ -920,6 +1008,12 @@ class MainActivity : AppCompatActivity() {
                 setOnClickListener {
                     if (currentMcpUrl.isEmpty()) {
                         Toast.makeText(this@MainActivity, "Wait for LIVE status + MCP URL first", Toast.LENGTH_LONG).show()
+                    } else if (BridgeHub.networkMode == "funnel" && !currentFunnelReady) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "Public Funnel is not verified yet — wait for FUNNEL OK before pairing",
+                            Toast.LENGTH_LONG,
+                        ).show()
                     } else {
                         val prompt = """
                             Connect to my BrowsAI MCP server at $currentMcpUrl and pair with it for me.
@@ -1378,6 +1472,40 @@ class MainActivity : AppCompatActivity() {
                 ).apply { topMargin = dp(8) }
             }
             addView(modeHintText)
+
+            val recoveryRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { topMargin = dp(10) }
+            }
+            val recheckBtn = Button(this@MainActivity).apply {
+                text = "Re-verify Funnel"
+                isAllCaps = false
+                textSize = 12f
+                setTextColor(colText)
+                background = roundRect(colSurface, colStrokeStrong, 11)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { rightMargin = dp(6) }
+                setOnClickListener {
+                    Toast.makeText(this@MainActivity, "Checking Public Funnel from outside…", Toast.LENGTH_SHORT).show()
+                    bgExec.execute { ControlClient.recheckFunnel() }
+                }
+            }
+            val resetTsBtn = Button(this@MainActivity).apply {
+                text = "Reset Tailscale Node"
+                isAllCaps = false
+                textSize = 12f
+                setTextColor(colRed)
+                background = roundRect(colDangerSurface, colDangerStroke, 11)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { leftMargin = dp(6) }
+                setOnClickListener { confirmResetTailscaleNode() }
+            }
+            recoveryRow.addView(recheckBtn)
+            recoveryRow.addView(resetTsBtn)
+            addView(recoveryRow)
         }
         col.addView(networkCard)
 
@@ -1504,6 +1632,7 @@ class MainActivity : AppCompatActivity() {
         if (::refreshLogIcon.isInitialized) {
             refreshLogIcon.animate().rotationBy(360f).setDuration(480).start()
         }
+        bgExec.execute { ControlClient.recheckFunnel() }
         refreshBridgeLog()
     }
 
@@ -1632,7 +1761,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateStatusBanner(backendState: String? = null) {
         val paused = BridgeHub.paused
-        val modeLabel = if (BridgeHub.networkMode == "funnel") "Public Funnel" else "Tailnet Only"
+        val funnelMode = BridgeHub.networkMode == "funnel"
+        val modeLabel = if (funnelMode) "Public Funnel" else "Tailnet Only"
         when {
             paused -> {
                 statusBanner.background = roundRect(colAmberSurface, colAmberStroke, 20)
@@ -1642,6 +1772,15 @@ class MainActivity : AppCompatActivity() {
                 pauseBtn.text = "Resume"
                 pauseBtn.setCompoundDrawablesRelativeWithIntrinsicBounds(android.R.drawable.ic_media_play, 0, 0, 0)
                 updateTopPill("PAUSED", false)
+            }
+            backendState == "Error" -> {
+                statusBanner.background = roundRect(colDangerSurface, colDangerStroke, 20)
+                statusTitle.setTextColor(colRed)
+                statusTitle.text = "Bridge error"
+                statusSub.text = currentTsError.ifEmpty { "Check Bridge log in Settings" }.take(95)
+                pauseBtn.text = "Pause"
+                pauseBtn.setCompoundDrawablesRelativeWithIntrinsicBounds(android.R.drawable.ic_media_pause, 0, 0, 0)
+                updateTopPill("ERROR", false)
             }
             backendState == "NeedsLogin" -> {
                 statusBanner.background = roundRect(colAmberSurface, colAmberStroke, 20)
@@ -1655,18 +1794,46 @@ class MainActivity : AppCompatActivity() {
             backendState == "Running" && !currentTlsReady -> {
                 statusBanner.background = roundRect(colAmberSurface, colAmberStroke, 20)
                 statusTitle.setTextColor(colAmberText)
-                statusTitle.text = "Running · TLS not ready"
-                statusSub.text = currentTlsError.ifEmpty { "Waiting for Funnel TLS certificate…" }.take(80)
+                statusTitle.text = "Preparing TLS certificate…"
+                val fallbackMsg = if (currentCertWarming) {
+                    "First-time Let's Encrypt setup takes ~1–5 min · avoid toggling mode"
+                } else {
+                    "Waiting for Tailscale TLS certificate…"
+                }
+                statusSub.text = currentTlsError.ifEmpty { fallbackMsg }.take(95)
                 pauseBtn.text = "Pause"
                 pauseBtn.setCompoundDrawablesRelativeWithIntrinsicBounds(android.R.drawable.ic_media_pause, 0, 0, 0)
                 updateTopPill("TLS WAIT", false)
             }
+            backendState == "Running" && funnelMode && !currentFunnelReady -> {
+                statusBanner.background = roundRect(colAmberSurface, colAmberStroke, 20)
+                statusTitle.setTextColor(colAmberText)
+                if (everFunnelReady) {
+                    statusTitle.text = "Running · Funnel unreachable"
+                    statusSub.text = currentFunnelProbeError
+                        .ifEmpty { "Public check failed (disable other VPNs or tap Refresh)" }
+                        .take(95)
+                    updateTopPill("FUNNEL WARN", false)
+                } else {
+                    statusTitle.text = "Preparing Public Funnel…"
+                    statusSub.text = currentFunnelProbeError
+                        .ifEmpty { "TLS cert ready · verifying public Funnel edge…" }
+                        .take(95)
+                    updateTopPill("FUNNEL WAIT", false)
+                }
+                pauseBtn.text = "Pause"
+                pauseBtn.setCompoundDrawablesRelativeWithIntrinsicBounds(android.R.drawable.ic_media_pause, 0, 0, 0)
+            }
             else -> {
-                val live = backendState == "Running"
+                val live = backendState == "Running" && currentTlsReady && (!funnelMode || currentFunnelReady)
                 statusBanner.background = roundRect(colGreenSurface, colGreenStroke, 20)
                 statusTitle.setTextColor(colGreenText)
                 statusTitle.text = if (live) "LIVE · $modeLabel" else "Starting · $modeLabel"
-                statusSub.text = "MCP server + Traffic Sandbox active"
+                statusSub.text = if (live && funnelMode) {
+                    "Verified from public internet · Traffic Sandbox active"
+                } else {
+                    "MCP server + Traffic Sandbox active"
+                }
                 pauseBtn.text = "Pause"
                 pauseBtn.setCompoundDrawablesRelativeWithIntrinsicBounds(android.R.drawable.ic_media_pause, 0, 0, 0)
                 updateTopPill(if (live) "LIVE" else "STARTING", live)
