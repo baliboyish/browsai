@@ -26,7 +26,7 @@ class HostPolicyTest {
     }
 
     @Test
-    private fun canonicalIPv4MatchesGo() {
+    fun canonicalIPv4MatchesGo() {
         // Obfuscated loopback forms must all resolve to 127.0.0.1 and be blocked.
         val loopbacks = listOf(
             "0x7f.1", "0x7f000001", "0177.0.0.1", "2130706433", "127.1"
