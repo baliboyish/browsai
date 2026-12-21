@@ -19,7 +19,7 @@ object SnapshotJs {
         val limit = maxNodes.coerceIn(MIN_NODES, MAX_NODES)
         val startOffset = offset.coerceAtLeast(0)
         val selector = if (onlyInteractive) {
-            "'a,button,input,textarea,select,[role=button],[role=link],[role=textbox],[contenteditable=\"true\"],[contenteditable=\"\"],[tabindex]'"
+            "'a,button,input,textarea,select,[role=button],[role=link],[role=textbox],[role=searchbox],[role=combobox],[role=tab],[role=menuitem],[role=option],[role=switch],[role=checkbox],[role=radio],[contenteditable=\"true\"],[contenteditable=\"plaintext-only\"],[contenteditable=\"\"],[tabindex]'"
         } else {
             "'*'"
         }

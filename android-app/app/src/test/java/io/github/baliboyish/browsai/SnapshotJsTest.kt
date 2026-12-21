@@ -43,4 +43,13 @@ class SnapshotJsTest {
         assertTrue(script.contains("!el || !el.isConnected"))
         assertTrue(script.contains("stale_ref"))
     }
+
+    @Test
+    fun includesPlaintextOnlyContentEditableAndModernAriaRoles() {
+        val script = SnapshotJs.buildSnapshotScript(onlyInteractive = true)
+        assertTrue(script.contains("contenteditable=\"plaintext-only\""))
+        assertTrue(script.contains("[role=tab]"))
+        assertTrue(script.contains("[role=combobox]"))
+        assertTrue(script.contains("[role=searchbox]"))
+    }
 }

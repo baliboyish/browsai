@@ -6,6 +6,7 @@ import android.content.MutableContextWrapper
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.ConsoleMessage
 import android.webkit.RenderProcessGoneDetail
@@ -53,6 +54,7 @@ object BrowserSessionManager : TabController {
     ) {
         var lastKnownUrl: String = ""
         var lastKnownTitle: String = ""
+        var needsInitialLoad: Boolean = false
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -66,17 +68,28 @@ object BrowserSessionManager : TabController {
     @Volatile private var uiHost: UiHost? = null
     @Volatile private var hostContext: Context? = null
     @Volatile private var initialized = false
+    @Volatile private var wholeDocDrawEnabled = false
+    @Volatile private var cachedTabs: List<TabInfo> = emptyList()
 
-    fun ensureInitialized(context: Context): Boolean {
-        val app = context.applicationContext
-        appContext = app
+    fun isUiHostAttached(): Boolean = uiHost != null
+
+    /**
+     * Immediately binds BridgeHub callbacks without blocking Service.onCreate().
+     */
+    fun registerBridgeCallbacks(context: Context) {
+        appContext = context.applicationContext
         BridgeHub.trafficGuard = trafficGuard
         BridgeHub.tabController = this
         BridgeHub.onEngineNeeded = { ensureEngineReady() }
         BridgeHub.onEngineUnresponsive = { recoverActiveTab() }
+    }
+
+    fun ensureInitialized(context: Context): Boolean {
+        val app = context.applicationContext
+        registerBridgeCallbacks(app)
 
         var ok = false
-        runOnMainBlocking {
+        runOnMainBlocking(timeoutMs = 8_000) {
             if (!initialized || browserTabs.isEmpty()) {
                 val restored = restoreTabsLocked(app)
                 if (!restored) {
@@ -91,11 +104,19 @@ object BrowserSessionManager : TabController {
             }
             val active = activeTabOrNullLocked()
             if (active != null) {
+                if (active.needsInitialLoad && active.lastKnownUrl.isNotEmpty() && trafficGuard.checkUrl(active.lastKnownUrl) == null) {
+                    active.needsInitialLoad = false
+                    active.webView.loadUrl(active.lastKnownUrl)
+                }
+                if (uiHost == null) {
+                    preMeasureOffscreenLocked(active.webView)
+                }
                 active.webView.onResume()
                 active.webView.resumeTimers()
                 BridgeHub.engine = active.engine
                 ok = true
             }
+            refreshCachedTabsLocked()
         }
         return ok
     }
@@ -131,10 +152,12 @@ object BrowserSessionManager : TabController {
             }
             // Keep active tab WebView timers/rendering alive for background MCP calls.
             activeTabOrNullLocked()?.let {
+                preMeasureOffscreenLocked(it.webView)
                 it.webView.onResume()
                 it.webView.resumeTimers()
                 BridgeHub.engine = it.engine
             }
+            refreshCachedTabsLocked()
         }
     }
 
@@ -211,33 +234,36 @@ object BrowserSessionManager : TabController {
     // --- TabController (MCP browser_tabs) ---
 
     override fun listTabs(): List<TabInfo> {
-        var result: List<TabInfo> = emptyList()
-        runOnMainBlocking {
-            result = browserTabs.map { tab ->
-                TabInfo(
-                    tabId = tab.id,
-                    active = tab.id == activeBrowserTabId,
-                    url = tab.webView.url?.takeIf { it.isNotEmpty() && it != "about:blank" }
-                        ?: tab.lastKnownUrl,
-                    title = tab.webView.title?.takeIf { it.isNotBlank() } ?: tab.lastKnownTitle,
-                )
-            }
+        val app = appContext
+        if (!initialized && app != null) {
+            ensureInitialized(app)
         }
-        return result
+        val completed = runOnMainBlocking(timeoutMs = 4_000) {
+            refreshCachedTabsLocked()
+        }
+        return if (completed) cachedTabs else cachedTabs
     }
 
     override fun openTab(url: String?): String? {
         val app = appContext ?: return null
+        if (!initialized) {
+            ensureInitialized(app)
+        }
         var id: String? = null
-        runOnMainBlocking {
-            val tab = createTabLocked(app)
-            if (!url.isNullOrEmpty()) tab.lastKnownUrl = url
-            browserTabs.add(tab)
-            activateTabLocked(tab)
-            if (!url.isNullOrEmpty()) {
-                tab.engine.navigate(url)
+        runOnMainBlocking(timeoutMs = 8_000) {
+            try {
+                val tab = createTabLocked(app)
+                if (!url.isNullOrEmpty()) tab.lastKnownUrl = url
+                browserTabs.add(tab)
+                activateTabLocked(tab)
+                if (!url.isNullOrEmpty()) {
+                    tab.engine.navigate(url)
+                }
+                refreshCachedTabsLocked()
+                id = tab.id
+            } catch (e: Exception) {
+                BridgeHub.recordConsole("ERROR", "openTab failed: ${e.message}")
             }
-            id = tab.id
         }
         return id
     }
@@ -287,15 +313,32 @@ object BrowserSessionManager : TabController {
 
     private fun activateTabLocked(tab: BrowserTab) {
         activeBrowserTabId = tab.id
+        if (tab.needsInitialLoad && tab.lastKnownUrl.isNotEmpty()) {
+            tab.needsInitialLoad = false
+            if (trafficGuard.checkUrl(tab.lastKnownUrl) == null) {
+                tab.webView.loadUrl(tab.lastKnownUrl)
+            }
+        }
+        if (uiHost == null) {
+            preMeasureOffscreenLocked(tab.webView)
+        }
         tab.webView.onResume()
         tab.webView.resumeTimers()
         BridgeHub.engine = tab.engine
+        refreshCachedTabsLocked()
         uiHost?.onActiveTabChanged(tab)
         uiHost?.onTabsChanged()
         persistTabsLocked()
     }
 
     private fun createTabLocked(app: Context, restoredId: String? = null): BrowserTab {
+        if (!wholeDocDrawEnabled) {
+            wholeDocDrawEnabled = true
+            try {
+                WebView.enableSlowWholeDocumentDraw()
+            } catch (_: Throwable) {
+            }
+        }
         val tabId = restoredId?.takeIf { it.isNotBlank() } ?: "tab_${nextBrowserTabSeq}"
         tabId.removePrefix("tab_").toIntOrNull()?.let { seq ->
             if (seq >= nextBrowserTabSeq) nextBrowserTabSeq = seq + 1
@@ -303,8 +346,35 @@ object BrowserSessionManager : TabController {
         val wrapper = MutableContextWrapper(hostContext ?: app)
         lateinit var tabRef: BrowserTab
         val webView = buildWebViewLocked(wrapper) { tabRef }
+        if (uiHost == null) {
+            preMeasureOffscreenLocked(webView)
+        }
         tabRef = BrowserTab(tabId, wrapper, webView, WebViewEngine(webView, trafficGuard))
         return tabRef
+    }
+
+    private fun preMeasureOffscreenLocked(webView: WebView) {
+        if (webView.width <= 0 || webView.height <= 0) {
+            val w = 1080
+            val h = 1920
+            webView.measure(
+                View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY),
+            )
+            webView.layout(0, 0, w, h)
+        }
+    }
+
+    private fun refreshCachedTabsLocked() {
+        cachedTabs = browserTabs.map { tab ->
+            TabInfo(
+                tabId = tab.id,
+                active = tab.id == activeBrowserTabId,
+                url = tab.webView.url?.takeIf { it.isNotEmpty() && it != "about:blank" }
+                    ?: tab.lastKnownUrl,
+                title = tab.webView.title?.takeIf { it.isNotBlank() } ?: tab.lastKnownTitle,
+            )
+        }
     }
 
     private fun recreateTabWebViewLocked(tab: BrowserTab, reloadLastUrl: Boolean) {
@@ -356,6 +426,7 @@ object BrowserSessionManager : TabController {
                     super.doUpdateVisitedHistory(view, url, isReload)
                     if (!url.isNullOrEmpty() && url != "about:blank") {
                         tabProvider().lastKnownUrl = url
+                        refreshCachedTabsLocked()
                         persistTabsLocked()
                     }
                 }
@@ -367,6 +438,7 @@ object BrowserSessionManager : TabController {
                         tab.lastKnownUrl = url
                     }
                     tab.lastKnownTitle = view?.title ?: tab.lastKnownTitle
+                    refreshCachedTabsLocked()
                     persistTabsLocked()
                     uiHost?.onTabsChanged()
                 }
@@ -475,23 +547,26 @@ object BrowserSessionManager : TabController {
             tab.lastKnownTitle = obj.optString("title")
             val url = BrowserTabStore.sanitizeUrlForPersistence(obj.optString("url"))
             tab.lastKnownUrl = url
+            tab.needsInitialLoad = url.isNotEmpty()
             browserTabs.add(tab)
             if (tab.id == savedActiveId) restoredActive = tab
-            if (url.isNotEmpty() && trafficGuard.checkUrl(url) == null) {
-                tab.webView.loadUrl(url)
-            }
         }
         if (browserTabs.isEmpty()) return false
         val active = restoredActive ?: browserTabs.first()
         activeBrowserTabId = active.id
         BridgeHub.engine = active.engine
+        if (active.needsInitialLoad && active.lastKnownUrl.isNotEmpty() && trafficGuard.checkUrl(active.lastKnownUrl) == null) {
+            active.needsInitialLoad = false
+            active.webView.loadUrl(active.lastKnownUrl)
+        }
+        refreshCachedTabsLocked()
         return true
     }
 
-    private fun runOnMainBlocking(block: () -> Unit) {
+    private fun runOnMainBlocking(timeoutMs: Long = 5_000, block: () -> Unit): Boolean {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             block()
-            return
+            return true
         }
         val latch = CountDownLatch(1)
         mainHandler.post {
@@ -501,6 +576,6 @@ object BrowserSessionManager : TabController {
                 latch.countDown()
             }
         }
-        latch.await(5, TimeUnit.SECONDS)
+        return latch.await(timeoutMs, TimeUnit.MILLISECONDS)
     }
 }

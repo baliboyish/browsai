@@ -301,9 +301,9 @@ class MainActivity : AppCompatActivity() {
         welcomeScreen = WelcomeScreenView(
             context = this,
             version = try {
-                packageManager.getPackageInfo(packageName, 0).versionName ?: "0.3.9"
+                packageManager.getPackageInfo(packageName, 0).versionName ?: "0.3.14"
             } catch (_: Exception) {
-                "0.3.9"
+                "0.3.14"
             },
             onEnter = { dismissWelcomeScreen() },
             onQuickPair = { quickPairFromWelcome() },
@@ -374,10 +374,19 @@ class MainActivity : AppCompatActivity() {
 
     private fun startBridgeService() {
         val serviceIntent = Intent(this, BridgeService::class.java)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(serviceIntent)
-        } else {
-            startService(serviceIntent)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(serviceIntent)
+            } else {
+                startService(serviceIntent)
+            }
+        } catch (_: Exception) {
+            // If a delayed restart runs while transitioning to background on
+            // Android 12+, fall back to startService rather than crashing.
+            try {
+                startService(serviceIntent)
+            } catch (_: Exception) {
+            }
         }
     }
 

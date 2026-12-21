@@ -108,23 +108,5 @@ class TrafficGuard(
         }
     }
 
-    private fun redactUrl(raw: String): String {
-        val uri = try {
-            Uri.parse(raw)
-        } catch (_: Exception) {
-            return raw
-        }
-        val keys = uri.queryParameterNames ?: return raw
-        val sensitive = setOf(
-            "token", "access_token", "refresh_token", "id_token",
-            "api_key", "apikey", "key", "secret", "password", "auth", "code", "session",
-        )
-        if (keys.none { it.lowercase() in sensitive }) return raw
-        val builder = uri.buildUpon().clearQuery()
-        for (k in keys) {
-            val v = if (k.lowercase() in sensitive) "REDACTED" else uri.getQueryParameter(k)
-            builder.appendQueryParameter(k, v)
-        }
-        return builder.build().toString()
-    }
+    private fun redactUrl(raw: String): String = UrlRedactor.redact(raw)
 }

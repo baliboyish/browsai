@@ -1,17 +1,21 @@
 package io.github.baliboyish.browsai
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.RectF
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
 import android.view.View
 import android.webkit.WebView
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.roundToInt
 
 /**
  * WebView-backed implementation of BrowserEngine.
@@ -22,19 +26,42 @@ class WebViewEngine(
     private val trafficGuard: TrafficGuard,
 ) : BrowserEngine {
 
+    sealed class ScreenshotResult {
+        data class Ok(val base64: String) : ScreenshotResult()
+        data object BlankFrame : ScreenshotResult()
+        data object NoSurface : ScreenshotResult()
+    }
+
     private val main = Handler(Looper.getMainLooper())
+    @Volatile private var cachedUrl: String = ""
+    @Volatile private var cachedTitle: String = ""
 
     override val currentUrl: String
-        get() = onMainSyncOrNull { webView.url ?: "" } ?: ""
+        get() {
+            val live = onMainSyncOrNull(timeoutMs = 3_000) { webView.url ?: "" }
+            if (live != null) {
+                if (live.isNotEmpty() && live != "about:blank") cachedUrl = live
+                return live.ifEmpty { cachedUrl }
+            }
+            return cachedUrl
+        }
 
     override val currentTitle: String
-        get() = onMainSyncOrNull { webView.title ?: "" } ?: ""
+        get() {
+            val live = onMainSyncOrNull(timeoutMs = 3_000) { webView.title ?: "" }
+            if (live != null) {
+                if (live.isNotBlank()) cachedTitle = live
+                return live.ifBlank { cachedTitle }
+            }
+            return cachedTitle
+        }
 
     override fun navigate(url: String): ActionOutcome {
         val blocked = trafficGuard.checkUrl(url)
         if (blocked != null) {
             return ActionOutcome("not_sent", blocked, "Blocked by Aibrows Traffic Sandbox")
         }
+        cachedUrl = url
         main.post { webView.loadUrl(url) }
         return ActionOutcome("sent")
     }
@@ -108,15 +135,16 @@ class WebViewEngine(
               const rawTag = (rawEl.tagName || '').toLowerCase();
               const rawIsField = rawTag === 'input' || rawTag === 'textarea';
               if (!rawIsField && !rawEl.isContentEditable) {
-                const editable = (rawEl.querySelector && rawEl.querySelector('[contenteditable="true"],[contenteditable=""],textarea,input'))
-                  || (rawEl.closest && rawEl.closest('[contenteditable="true"],[contenteditable=""]'));
+                const editable = (rawEl.querySelector && rawEl.querySelector('[contenteditable="true"],[contenteditable="plaintext-only"],[contenteditable=""],textarea,input,[role="textbox"],[role="searchbox"],[role="combobox"]'))
+                  || (rawEl.closest && rawEl.closest('[contenteditable="true"],[contenteditable="plaintext-only"],[contenteditable=""]'));
                 if (editable) el = editable;
               }
               if (el.scrollIntoView) el.scrollIntoView({ block: 'center', behavior: 'instant' });
               el.focus();
               const tag = (el.tagName || '').toLowerCase();
+              const role = (el.getAttribute && (el.getAttribute('role') || '').toLowerCase()) || '';
               const isField = tag === 'input' || tag === 'textarea';
-              const isRich = !isField && (el.isContentEditable || el.getAttribute('role') === 'textbox');
+              const isRich = !isField && (el.isContentEditable || role === 'textbox' || role === 'searchbox' || role === 'combobox');
               if (!isField && !isRich) {
                 return JSON.stringify({ outcome: 'not_sent', error_code: 'not_editable', hint: 'Element is not an input, textarea, or contenteditable editor.' });
               }
@@ -290,11 +318,14 @@ class WebViewEngine(
               else if (dir === 'left') window.scrollBy(-amt, 0);
               else if (dir === 'right') window.scrollBy(amt, 0);
               else window.scrollBy(0, amt);
-              let moved = window.scrollX !== beforeX || window.scrollY !== beforeY;
+              const movedDist = Math.hypot(window.scrollX - beforeX, window.scrollY - beforeY);
+              let moved = movedDist >= Math.min(24, amt * 0.25);
               if (!moved) {
                 const el = bestScrollableContainer();
                 if (el) {
-                  moved = applyScroll(el);
+                  moved = applyScroll(el) || movedDist > 0;
+                } else {
+                  moved = movedDist > 0;
                 }
               }
               return JSON.stringify({
@@ -322,35 +353,185 @@ class WebViewEngine(
     }
 
     fun captureScreenshotBase64(maxWidth: Int = 720, quality: Int = 75): String? {
-        // 1. Ensure WebView is resumed and let Chromium flush a visual frame
-        //    after navigation or while backgrounded.
-        waitForVisualFrame(timeoutMs = 400)
+        return when (val res = captureScreenshotResult(maxWidth, quality)) {
+            is ScreenshotResult.Ok -> res.base64
+            else -> null
+        }
+    }
 
-        var bitmap = drawWebViewBitmap(forceSoftwareLayer = false) ?: return null
-        if (isBitmapBlank(bitmap)) {
-            // Detached / background hardware-accelerated WebViews (including
-            // canvas/WebGL layers) can draw a uniform blank frame on the first
-            // software Canvas draw. Retry once with LAYER_TYPE_SOFTWARE + visual
-            // frame flush, then restore the original layer type.
-            bitmap.recycle()
-            bitmap = drawWebViewBitmap(forceSoftwareLayer = true) ?: return null
+    fun captureScreenshotResult(maxWidth: Int = 720, quality: Int = 75): ScreenshotResult {
+        // 1. Ensure WebView is resumed and measured BEFORE waiting for load/frames
+        //    so Chromium has a real 1080x1920 viewport even when backgrounded.
+        val ready = onMainSyncOrNull(timeoutMs = 5_000) {
+            webView.onResume()
+            webView.resumeTimers()
+            ensureMeasuredLocked()
+            true
+        } ?: return ScreenshotResult.NoSurface
+        if (!ready) return ScreenshotResult.NoSurface
+
+        // 2. If a navigation just started, wait briefly for initial paint.
+        waitForInitialPageLoad(maxWaitMs = 2_500)
+
+        val retryDelays = longArrayOf(0L, 220L, 380L, 600L)
+        var bitmap: Bitmap? = null
+        var blank = true
+
+        for (attempt in retryDelays.indices) {
+            if (retryDelays[attempt] > 0L) {
+                try {
+                    Thread.sleep(retryDelays[attempt])
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+            waitForVisualFrame(timeoutMs = 450)
+            val forceSw = attempt >= 1
+            val candidate = drawWebViewBitmap(forceSoftwareLayer = forceSw) ?: continue
+            compositeVisibleCanvases(candidate)
+            blank = isBitmapBlank(candidate)
+            if (!blank) {
+                bitmap?.recycle()
+                bitmap = candidate
+                break
+            }
+            bitmap?.recycle()
+            bitmap = candidate
         }
 
-        val w = bitmap.width
-        val h = bitmap.height
+        val finalBitmap = bitmap ?: return ScreenshotResult.NoSurface
+        val curUrl = currentUrl
+        if (blank && curUrl.isNotEmpty() && curUrl != "about:blank") {
+            finalBitmap.recycle()
+            return ScreenshotResult.BlankFrame
+        }
+
+        val w = finalBitmap.width
+        val h = finalBitmap.height
         val targetW = maxWidth.coerceIn(240, 1080).coerceAtMost(w)
         val scaled = if (targetW < w) {
             val targetH = ((h.toFloat() / w) * targetW).toInt().coerceAtLeast(1)
-            Bitmap.createScaledBitmap(bitmap, targetW, targetH, true).also {
-                if (it != bitmap) bitmap.recycle()
+            Bitmap.createScaledBitmap(finalBitmap, targetW, targetH, true).also {
+                if (it != finalBitmap) finalBitmap.recycle()
             }
         } else {
-            bitmap
+            finalBitmap
         }
         val out = ByteArrayOutputStream()
         scaled.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(20, 95), out)
         scaled.recycle()
-        return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+        return ScreenshotResult.Ok(Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP))
+    }
+
+    private fun waitForInitialPageLoad(maxWaitMs: Long) {
+        if (Looper.myLooper() == Looper.getMainLooper()) return
+        val deadline = System.currentTimeMillis() + maxWaitMs
+        while (System.currentTimeMillis() < deadline) {
+            val progress = onMainSyncOrNull(timeoutMs = 1_500) { webView.progress } ?: 100
+            if (progress >= 100 || progress == 0) break
+            try {
+                Thread.sleep(200)
+            } catch (_: InterruptedException) {
+                break
+            }
+        }
+    }
+
+    /**
+     * Composites visible same-origin <canvas> elements (2D & WebGL) onto the
+     * software screenshot bitmap when the WebView is detached/backgrounded and
+     * GPU-backed canvas layers would otherwise draw empty.
+     */
+    private fun compositeVisibleCanvases(target: Bitmap) {
+        if (Looper.myLooper() == Looper.getMainLooper()) return
+        val script = """
+            (function() {
+              const out = [];
+              const vw = window.innerWidth || document.documentElement.clientWidth || 1;
+              const vh = window.innerHeight || document.documentElement.clientHeight || 1;
+              const roots = [];
+              const seen = new Set();
+              function walk(r, d) {
+                if (!r || seen.has(r) || d > 10) return;
+                seen.add(r);
+                roots.push(r);
+                const all = r.querySelectorAll ? r.querySelectorAll('*') : [];
+                for (const n of all) {
+                  if (n.shadowRoot) walk(n.shadowRoot, d + 1);
+                }
+              }
+              walk(document, 0);
+              for (const r of roots) {
+                const list = r.querySelectorAll ? r.querySelectorAll('canvas') : [];
+                for (const c of list) {
+                  if (out.length >= 6) break;
+                  const rect = c.getBoundingClientRect();
+                  if (rect.width < 24 || rect.height < 24) continue;
+                  if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= vh || rect.left >= vw) continue;
+                  try {
+                    const dataUrl = c.toDataURL('image/png');
+                    if (dataUrl && dataUrl.startsWith('data:image/png;base64,')) {
+                      out.push({
+                        x: rect.left / vw,
+                        y: rect.top / vh,
+                        w: rect.width / vw,
+                        h: rect.height / vh,
+                        b64: dataUrl.slice('data:image/png;base64,'.length)
+                      });
+                    }
+                  } catch (e) {}
+                }
+              }
+              return JSON.stringify(out);
+            })();
+        """.trimIndent()
+        val latch = CountDownLatch(1)
+        val rawRef = AtomicReference<String?>(null)
+        main.post {
+            try {
+                webView.evaluateJavascript(script) { raw ->
+                    rawRef.set(unescapeJsString(raw))
+                    latch.countDown()
+                }
+            } catch (_: Exception) {
+                latch.countDown()
+            }
+        }
+        if (!latch.await(1_500, TimeUnit.MILLISECONDS)) return
+        val jsonStr = rawRef.get() ?: return
+        val arr = try {
+            JSONArray(jsonStr)
+        } catch (_: Exception) {
+            return
+        }
+        if (arr.length() == 0) return
+        val canvas = Canvas(target)
+        val tw = target.width.toFloat()
+        val th = target.height.toFloat()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val b64 = obj.optString("b64")
+            if (b64.isEmpty()) continue
+            val bytes = try {
+                Base64.decode(b64, Base64.DEFAULT)
+            } catch (_: Exception) {
+                continue
+            }
+            val cbmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: continue
+            try {
+                if (!isBitmapBlank(cbmp)) {
+                    val left = (obj.optDouble("x", 0.0) * tw).toFloat()
+                    val top = (obj.optDouble("y", 0.0) * th).toFloat()
+                    val right = left + (obj.optDouble("w", 0.0) * tw).toFloat()
+                    val bottom = top + (obj.optDouble("h", 0.0) * th).toFloat()
+                    if (right > left && bottom > top) {
+                        canvas.drawBitmap(cbmp, null, RectF(left, top, right, bottom), null)
+                    }
+                }
+            } finally {
+                cbmp.recycle()
+            }
+        }
     }
 
     private fun waitForVisualFrame(timeoutMs: Long) {
