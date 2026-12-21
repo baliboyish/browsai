@@ -5,6 +5,7 @@ import android.graphics.Canvas
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
+import android.view.View
 import android.webkit.WebView
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -223,10 +224,23 @@ class WebViewEngine(
     }
 
     fun captureScreenshotBase64(maxWidth: Int = 720, quality: Int = 75): String? {
-        return onMainSyncOrNull {
-            val w = webView.width
-            val h = webView.height
-            if (w <= 0 || h <= 0) return@onMainSyncOrNull null
+        return onMainSyncOrNull(timeoutMs = 10_000) {
+            var w = webView.width
+            var h = webView.height
+            if (w <= 0 || h <= 0) {
+                // No surface yet: the Browser UI tab is hidden, the app is
+                // backgrounded, or this tab was never attached. Measure and
+                // lay the WebView out offscreen so it can still draw,
+                // instead of failing every screenshot with no_surface.
+                // Attaching it later re-layouts at MATCH_PARENT as usual.
+                w = 1080
+                h = 1920
+                webView.measure(
+                    View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY),
+                )
+                webView.layout(0, 0, w, h)
+            }
             val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bitmap)
             webView.draw(canvas)
@@ -250,7 +264,7 @@ class WebViewEngine(
      * Runs `block` on the main thread, returning its result, or `null` if the
      * main thread does not respond within the timeout (no NPE / blocking hang).
      */
-    private fun <T> onMainSyncOrNull(block: () -> T): T? {
+    private fun <T> onMainSyncOrNull(timeoutMs: Long = 5_000, block: () -> T): T? {
         if (Looper.myLooper() == Looper.getMainLooper()) return block()
         val latch = CountDownLatch(1)
         val ref = AtomicReference<T?>()
@@ -261,7 +275,7 @@ class WebViewEngine(
                 latch.countDown()
             }
         }
-        return if (latch.await(5, TimeUnit.SECONDS)) ref.get() else null
+        return if (latch.await(timeoutMs, TimeUnit.MILLISECONDS)) ref.get() else null
     }
 
     private fun unescapeJsString(raw: String?): String {
