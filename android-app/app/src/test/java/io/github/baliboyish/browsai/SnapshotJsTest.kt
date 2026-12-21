@@ -52,4 +52,13 @@ class SnapshotJsTest {
         assertTrue(script.contains("[role=combobox]"))
         assertTrue(script.contains("[role=searchbox]"))
     }
+
+    @Test
+    fun emitsReadableValueFieldWithSensitiveRedaction() {
+        val script = SnapshotJs.buildSnapshotScript()
+        assertTrue(script.contains("value: currentValue"))
+        assertTrue(script.contains("currentValue = '[REDACTED]'"))
+        assertTrue(script.contains("isContentEditable"))
+        assertTrue(script.contains("isFormField"))
+    }
 }

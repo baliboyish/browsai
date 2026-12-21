@@ -29,4 +29,5 @@ data class ActionOutcome(
     val outcome: String, // "sent" | "not_sent" | "unknown"
     val errorCode: String? = null,
     val hint: String? = null,
+    val value: String? = null,
 )
