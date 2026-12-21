@@ -13,10 +13,16 @@ interface BrowserEngine {
     fun goBack(): ActionOutcome
     fun goForward(): ActionOutcome
     fun reload(): ActionOutcome
-    fun snapshot(onlyInteractive: Boolean = true, maxNodes: Int = 120, onResult: (String) -> Unit)
+    fun snapshot(
+        onlyInteractive: Boolean = true,
+        maxNodes: Int = 120,
+        offset: Int = 0,
+        viewportOnly: Boolean = false,
+        onResult: (String) -> Unit,
+    )
     fun click(ref: String, onResult: (ActionOutcome) -> Unit)
     fun type(ref: String, text: String, clear: Boolean = true, submit: Boolean = false, onResult: (ActionOutcome) -> Unit)
-    fun scroll(direction: String, amount: Int, onResult: (ActionOutcome) -> Unit)
+    fun scroll(direction: String, amount: Int, ref: String? = null, onResult: (ActionOutcome) -> Unit)
 }
 
 data class ActionOutcome(
