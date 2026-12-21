@@ -32,8 +32,8 @@ android {
         applicationId = "io.github.baliboyish.browsai"
         minSdk = 28
         targetSdk = 35
-        versionCode = 18
-        versionName = "0.3.11"
+        versionCode = 19
+        versionName = "0.3.12"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
