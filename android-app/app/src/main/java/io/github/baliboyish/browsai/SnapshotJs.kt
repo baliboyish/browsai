@@ -14,7 +14,7 @@ object SnapshotJs {
               const gen = (window.__browsaiGen || 0) + 1;
               window.__browsaiGen = gen;
               window.__browsaiRefs = {};
-              const selector = ${if (onlyInteractive) "'a,button,input,textarea,select,[role=button],[role=link],[tabindex]'" else "'*'"};
+              const selector = ${if (onlyInteractive) "'a,button,input,textarea,select,[role=button],[role=link],[role=textbox],[contenteditable=\"true\"],[contenteditable=\"\"],[tabindex]'" else "'*'"};
               const nodes = [];
               let i = 0;
               for (const el of document.querySelectorAll(selector)) {
@@ -35,7 +35,7 @@ object SnapshotJs {
                 const viewportWidth = window.innerWidth || document.documentElement.clientWidth;
                 const inViewport = rect.bottom > 0 && rect.right > 0 &&
                     rect.top < viewportHeight && rect.left < viewportWidth;
-                const label = isSensitive ? '[REDACTED]' : (el.getAttribute('aria-label') || el.innerText || el.placeholder || el.value || '').trim().slice(0, 80);
+                const label = isSensitive ? '[REDACTED]' : (el.getAttribute('aria-label') || el.innerText || el.placeholder || el.getAttribute('data-placeholder') || el.value || '').trim().slice(0, 80);
                 nodes.push({
                   ref,
                   tag,

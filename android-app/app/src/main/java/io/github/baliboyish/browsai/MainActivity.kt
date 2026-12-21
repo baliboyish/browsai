@@ -32,19 +32,23 @@ import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
 import android.view.animation.OvershootInterpolator
 import android.view.inputmethod.EditorInfo
+import android.app.Activity
 import android.webkit.ConsoleMessage
 import android.webkit.WebChromeClient
+import android.webkit.ValueCallback
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -94,9 +98,38 @@ class MainActivity : AppCompatActivity() {
     private val bgExec = Executors.newSingleThreadExecutor()
     private var polling = false
 
-    private lateinit var webView: WebView
     private val trafficGuard = TrafficGuard()
-    private lateinit var engine: WebViewEngine
+
+    // --- Browser multi-tab ---
+    // Each tab owns its WebView + engine; only the active tab's WebView is
+    // attached to webFrame, and BridgeHub.engine always points at the
+    // active tab so MCP tools act on what the user sees.
+    private class BrowserTab(val id: String, val webView: WebView, val engine: WebViewEngine)
+    private val browserTabs = mutableListOf<BrowserTab>()
+    private var activeBrowserTabId: String = ""
+    private var nextBrowserTabSeq = 1
+    private lateinit var webFrame: FrameLayout
+    private lateinit var tabStrip: LinearLayout
+    private val webView: WebView get() = activeBrowserTab().webView
+    private val engine: WebViewEngine get() = activeBrowserTab().engine
+
+    // Pending <input type=file> callback from the page (user-side picker).
+    private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
+    private val fileChooserLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        val callback = fileChooserCallback
+        fileChooserCallback = null
+        if (callback == null) return@registerForActivityResult
+        val uris = if (result.resultCode == Activity.RESULT_OK) {
+            WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+        } else {
+            null
+        }
+        // Only URIs the user explicitly picked are handed back to the page;
+        // cancel delivers null so the input resets.
+        callback.onReceiveValue(uris)
+    }
 
     private lateinit var homeView: View
     private lateinit var browserView: View
@@ -188,31 +221,12 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        webView = WebView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-            )
-            webViewClient = trafficGuard
-            webChromeClient = object : WebChromeClient() {
-                override fun onConsoleMessage(msg: ConsoleMessage?): Boolean {
-                    if (msg != null) {
-                        BridgeHub.recordConsole(msg.messageLevel().name, msg.message())
-                    }
-                    return super.onConsoleMessage(msg)
-                }
-            }
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
-            settings.allowFileAccess = false
-            settings.allowContentAccess = false
-            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-            settings.safeBrowsingEnabled = true
-        }
-
-        engine = WebViewEngine(webView, trafficGuard)
-        BridgeHub.engine = engine
+        val firstTab = createBrowserTab()
+        browserTabs.add(firstTab)
+        activeBrowserTabId = firstTab.id
+        BridgeHub.engine = firstTab.engine
         BridgeHub.trafficGuard = trafficGuard
+        BridgeHub.tabController = tabController
         BridgeHub.onUserHandoff = { reason ->
             runOnUiThread {
                 handoffText.text = reason ?: "Agent paused for manual action."
@@ -283,6 +297,19 @@ class MainActivity : AppCompatActivity() {
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             v.setPadding(0, bars.top, 0, 0)
             dockLayoutParams?.bottomMargin = bars.bottom + dp(14)
+            // The floating dock overlays the bottom of the screen. Home and
+            // Settings compensate with bottom padding; the Browser tab must
+            // end its WebView viewport above the dock, otherwise fixed
+            // bottom UI of heavy SPAs (e.g. the Google Flow prompt bar)
+            // hides under the dock and scroll gestures starting there hit
+            // the dock instead of the page.
+            if (::webFrame.isInitialized) {
+                val lp = webFrame.layoutParams as? LinearLayout.LayoutParams
+                if (lp != null) {
+                    lp.bottomMargin = bars.bottom + dp(88)
+                    webFrame.layoutParams = lp
+                }
+            }
             insets
         }
 
@@ -1353,7 +1380,23 @@ class MainActivity : AppCompatActivity() {
         urlBar.addView(goBtn)
         col.addView(urlBar)
 
-        val webFrame = FrameLayout(this).apply {
+        // Browser tab strip: chip tap = switch, x = close, + = new tab.
+        tabStrip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), 0, dp(12), dp(6))
+        }
+        val tabStripScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+            addView(tabStrip)
+        }
+        col.addView(tabStripScroll)
+
+        webFrame = FrameLayout(this).apply {
             background = roundRect(colBgElev, colStroke, 20)
             clipChildren = true
             clipToPadding = true
@@ -1361,9 +1404,10 @@ class MainActivity : AppCompatActivity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
                 1f,
-            ).apply { setMargins(dp(12), 0, dp(12), dp(12)) }
+            ).apply { setMargins(dp(12), 0, dp(12), dp(88)) }
         }
-        webFrame.addView(webView)
+        attachActiveBrowserTab()
+        renderBrowserTabStrip()
         col.addView(webFrame)
         return col
     }
@@ -1950,7 +1994,232 @@ class MainActivity : AppCompatActivity() {
         bgExec.shutdownNow()
         BridgeHub.onUserHandoff = null
         BridgeHub.engine = null
-        webView.destroy()
+        BridgeHub.tabController = null
+        fileChooserCallback?.onReceiveValue(null)
+        fileChooserCallback = null
+        for (tab in browserTabs) {
+            (tab.webView.parent as? ViewGroup)?.removeView(tab.webView)
+            tab.webView.destroy()
+        }
+        browserTabs.clear()
         super.onDestroy()
+    }
+
+    // --- Browser multi-tab machinery ---
+
+    private fun activeBrowserTab(): BrowserTab =
+        browserTabs.firstOrNull { it.id == activeBrowserTabId } ?: browserTabs.first()
+
+    private fun createBrowserTab(): BrowserTab {
+        val tabWebView = WebView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            isNestedScrollingEnabled = true
+            // Every tab delegates sandbox decisions to the same TrafficGuard.
+            webViewClient = trafficGuard
+            webChromeClient = object : WebChromeClient() {
+                override fun onConsoleMessage(msg: ConsoleMessage?): Boolean {
+                    if (msg != null) {
+                        BridgeHub.recordConsole(msg.messageLevel().name, msg.message())
+                    }
+                    return super.onConsoleMessage(msg)
+                }
+
+                override fun onShowFileChooser(
+                    view: WebView?,
+                    filePathCallback: ValueCallback<Array<Uri>>?,
+                    fileChooserParams: FileChooserParams?,
+                ): Boolean {
+                    if (filePathCallback == null || fileChooserParams == null) return false
+                    // A still-pending chooser is cancelled before replacing it.
+                    fileChooserCallback?.onReceiveValue(null)
+                    fileChooserCallback = filePathCallback
+                    return try {
+                        fileChooserLauncher.launch(fileChooserParams.createIntent())
+                        true
+                    } catch (_: Exception) {
+                        fileChooserCallback = null
+                        filePathCallback.onReceiveValue(null)
+                        false
+                    }
+                }
+            }
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.allowFileAccess = false
+            settings.allowContentAccess = false
+            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            settings.safeBrowsingEnabled = true
+        }
+        val id = "tab_${nextBrowserTabSeq++}"
+        return BrowserTab(id, tabWebView, WebViewEngine(tabWebView, trafficGuard))
+    }
+
+    private fun attachActiveBrowserTab() {
+        if (!::webFrame.isInitialized) return
+        val active = activeBrowserTab()
+        if (active.webView.parent === webFrame && webFrame.childCount == 1) return
+        webFrame.removeAllViews()
+        (active.webView.parent as? ViewGroup)?.removeView(active.webView)
+        webFrame.addView(active.webView)
+    }
+
+    private fun activateBrowserTab(tab: BrowserTab) {
+        activeBrowserTabId = tab.id
+        BridgeHub.engine = tab.engine
+        attachActiveBrowserTab()
+        renderBrowserTabStrip()
+        val url = tab.webView.url
+        if (::urlInput.isInitialized && !url.isNullOrEmpty() && url != "about:blank") {
+            urlInput.setText(url)
+        }
+    }
+
+    private fun openBrowserTab(url: String?): BrowserTab {
+        val tab = createBrowserTab()
+        browserTabs.add(tab)
+        activateBrowserTab(tab)
+        if (!url.isNullOrEmpty()) {
+            tab.engine.navigate(url)
+        }
+        return tab
+    }
+
+    private fun closeBrowserTab(tabId: String): Boolean {
+        val tab = browserTabs.firstOrNull { it.id == tabId } ?: return false
+        browserTabs.remove(tab)
+        (tab.webView.parent as? ViewGroup)?.removeView(tab.webView)
+        tab.webView.destroy()
+        if (browserTabs.isEmpty()) {
+            // Closing the last tab leaves a fresh blank tab, never zero tabs.
+            val fresh = createBrowserTab()
+            browserTabs.add(fresh)
+            activateBrowserTab(fresh)
+        } else if (activeBrowserTabId == tabId) {
+            activateBrowserTab(browserTabs.last())
+        } else {
+            renderBrowserTabStrip()
+        }
+        return true
+    }
+
+    private fun renderBrowserTabStrip() {
+        if (!::tabStrip.isInitialized) return
+        tabStrip.removeAllViews()
+        for (tab in browserTabs) {
+            val isActive = tab.id == activeBrowserTabId
+            val chip = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(10), dp(5), dp(6), dp(5))
+                background = roundRect(
+                    if (isActive) colSurfaceAlt else colSurface,
+                    if (isActive) colGreenStroke else colStroke,
+                    12,
+                )
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { rightMargin = dp(6) }
+                setOnClickListener { activateBrowserTab(tab) }
+            }
+            val label = TextView(this).apply {
+                val host = try {
+                    Uri.parse(tab.webView.url ?: "").host
+                } catch (_: Exception) {
+                    null
+                }
+                text = tab.webView.title?.takeIf { it.isNotBlank() }?.take(18)
+                    ?: host?.take(18)
+                    ?: "New tab"
+                textSize = 11f
+                setTextColor(if (isActive) colText else colDim)
+                maxLines = 1
+            }
+            chip.addView(label)
+            val close = TextView(this).apply {
+                text = "×"
+                textSize = 13f
+                setTextColor(colMuted)
+                setPadding(dp(6), 0, dp(2), 0)
+                setOnClickListener { closeBrowserTab(tab.id) }
+            }
+            chip.addView(close)
+            tabStrip.addView(chip)
+        }
+        val add = TextView(this).apply {
+            text = "+"
+            textSize = 16f
+            setTextColor(colGreenText)
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(3), dp(10), dp(5))
+            background = roundRect(colSurface, colStroke, 12)
+            setOnClickListener { openBrowserTab(null) }
+        }
+        tabStrip.addView(add)
+    }
+
+    /** MCP browser_tabs bridge; marshals every call onto the main thread. */
+    private val tabController = object : TabController {
+        override fun listTabs(): List<TabInfo> {
+            var result: List<TabInfo> = emptyList()
+            runOnUiThreadBlocking {
+                result = browserTabs.map { tab ->
+                    TabInfo(
+                        tabId = tab.id,
+                        active = tab.id == activeBrowserTabId,
+                        url = tab.webView.url ?: "",
+                        title = tab.webView.title ?: "",
+                    )
+                }
+            }
+            return result
+        }
+
+        override fun openTab(url: String?): String? {
+            var id: String? = null
+            runOnUiThreadBlocking {
+                id = openBrowserTab(url).id
+            }
+            return id
+        }
+
+        override fun switchTab(tabId: String): Boolean {
+            var ok = false
+            runOnUiThreadBlocking {
+                val tab = browserTabs.firstOrNull { it.id == tabId }
+                if (tab != null) {
+                    activateBrowserTab(tab)
+                    ok = true
+                }
+            }
+            return ok
+        }
+
+        override fun closeTab(tabId: String): Boolean {
+            var ok = false
+            runOnUiThreadBlocking {
+                ok = closeBrowserTab(tabId)
+            }
+            return ok
+        }
+    }
+
+    private fun runOnUiThreadBlocking(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+            return
+        }
+        val latch = java.util.concurrent.CountDownLatch(1)
+        runOnUiThread {
+            try {
+                block()
+            } finally {
+                latch.countDown()
+            }
+        }
+        latch.await(5, java.util.concurrent.TimeUnit.SECONDS)
     }
 }

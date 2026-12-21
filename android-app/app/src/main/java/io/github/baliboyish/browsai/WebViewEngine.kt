@@ -89,24 +89,62 @@ class WebViewEngine(
     override fun type(ref: String, text: String, clear: Boolean, submit: Boolean, onResult: (ActionOutcome) -> Unit) {
         val safeRef = JSONObject.quote(ref)
         val safeText = JSONObject.quote(text)
-        val newValue = if (clear) safeText else "(el.value || '') + $safeText"
+        // Rich-text editors (contenteditable / role=textbox, e.g. the Google
+        // Flow prompt box) have no `value`; frameworks only react to real
+        // editing events. insertText via execCommand fires beforeinput/input
+        // exactly like physical typing. Plain input/textarea keep the native
+        // setter path so React-style controlled components still update.
         val script = """
             (function() {
               const el = window.__browsaiRefs && window.__browsaiRefs[$safeRef];
               if (!el) return JSON.stringify({ outcome: 'not_sent', error_code: 'stale_ref', hint: 'Call browser_snapshot again.' });
               el.focus();
-              const proto = Object.getPrototypeOf(el);
-              const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
-              const setter = descriptor?.set;
-              if (setter) {
-                setter.call(el, $newValue);
-              } else {
-                el.value = $newValue;
+              const tag = (el.tagName || '').toLowerCase();
+              const isField = tag === 'input' || tag === 'textarea';
+              const isRich = !isField && (el.isContentEditable || el.getAttribute('role') === 'textbox');
+              if (!isField && !isRich) {
+                return JSON.stringify({ outcome: 'not_sent', error_code: 'not_editable', hint: 'Element is not an input, textarea, or contenteditable editor.' });
               }
-              el.dispatchEvent(new Event('input', { bubbles: true }));
-              el.dispatchEvent(new Event('change', { bubbles: true }));
-              if ($submit && el.form) {
-                el.form.requestSubmit ? el.form.requestSubmit() : el.form.submit();
+              if (isRich) {
+                const sel = window.getSelection();
+                const range = document.createRange();
+                range.selectNodeContents(el);
+                if ($clear) {
+                  sel.removeAllRanges();
+                  sel.addRange(range);
+                } else {
+                  range.collapse(false);
+                  sel.removeAllRanges();
+                  sel.addRange(range);
+                }
+                let ok = false;
+                try { ok = document.execCommand('insertText', false, $safeText); } catch (e) { ok = false; }
+                if (!ok) {
+                  if ($clear) el.textContent = '';
+                  el.textContent = (el.textContent || '') + $safeText;
+                  el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: $safeText }));
+                }
+              } else {
+                const newValue = $clear ? $safeText : (el.value || '') + $safeText;
+                const proto = Object.getPrototypeOf(el);
+                const descriptor = Object.getOwnPropertyDescriptor(proto, 'value');
+                const setter = descriptor?.set;
+                if (setter) {
+                  setter.call(el, newValue);
+                } else {
+                  el.value = newValue;
+                }
+                el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: $safeText }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+              }
+              if ($submit) {
+                if (el.form) {
+                  el.form.requestSubmit ? el.form.requestSubmit() : el.form.submit();
+                } else {
+                  for (const type of ['keydown', 'keypress', 'keyup']) {
+                    el.dispatchEvent(new KeyboardEvent(type, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+                  }
+                }
               }
               return JSON.stringify({ outcome: 'sent' });
             })();
@@ -131,16 +169,54 @@ class WebViewEngine(
 
     override fun scroll(direction: String, amount: Int, onResult: (ActionOutcome) -> Unit) {
         val amt = amount.coerceIn(50, 2000)
-        val js = when (direction.lowercase()) {
-            "up" -> "window.scrollBy(0, -$amt);"
-            "left" -> "window.scrollBy(-$amt, 0);"
-            "right" -> "window.scrollBy($amt, 0);"
-            "top" -> "window.scrollTo(0, 0);"
-            "bottom" -> "window.scrollTo(0, document.body.scrollHeight);"
-            else -> "window.scrollBy(0, $amt);"
-        }
+        val dir = direction.lowercase()
+        // Heavy SPAs (e.g. Google Flow) scroll an inner container, not the
+        // window. Try the window first; if it did not move, scroll the
+        // largest scrollable element on the page instead.
+        val script = """
+            (function() {
+              const dir = ${JSONObject.quote(dir)};
+              const amt = $amt;
+              function largestScrollable() {
+                let best = null;
+                let bestArea = 0;
+                for (const el of document.querySelectorAll('*')) {
+                  const st = getComputedStyle(el);
+                  const oy = st.overflowY;
+                  const ox = st.overflowX;
+                  const canY = (oy === 'auto' || oy === 'scroll') && el.scrollHeight > el.clientHeight + 4;
+                  const canX = (ox === 'auto' || ox === 'scroll') && el.scrollWidth > el.clientWidth + 4;
+                  if (!canY && !canX) continue;
+                  const area = el.clientWidth * el.clientHeight;
+                  if (area > bestArea) { bestArea = area; best = el; }
+                }
+                return best;
+              }
+              const beforeX = window.scrollX;
+              const beforeY = window.scrollY;
+              if (dir === 'top') window.scrollTo(0, 0);
+              else if (dir === 'bottom') window.scrollTo(0, document.documentElement.scrollHeight);
+              else if (dir === 'up') window.scrollBy(0, -amt);
+              else if (dir === 'left') window.scrollBy(-amt, 0);
+              else if (dir === 'right') window.scrollBy(amt, 0);
+              else window.scrollBy(0, amt);
+              const windowMoved = window.scrollX !== beforeX || window.scrollY !== beforeY;
+              if (!windowMoved) {
+                const el = largestScrollable();
+                if (el) {
+                  if (dir === 'top') el.scrollTop = 0;
+                  else if (dir === 'bottom') el.scrollTop = el.scrollHeight;
+                  else if (dir === 'up') el.scrollBy(0, -amt);
+                  else if (dir === 'left') el.scrollBy(-amt, 0);
+                  else if (dir === 'right') el.scrollBy(amt, 0);
+                  else el.scrollBy(0, amt);
+                }
+              }
+              return JSON.stringify({ outcome: 'sent' });
+            })();
+        """.trimIndent()
         main.post {
-            webView.evaluateJavascript(js) {
+            webView.evaluateJavascript(script) {
                 onResult(ActionOutcome("sent"))
             }
         }

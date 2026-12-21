@@ -27,6 +27,7 @@ object BridgeHub {
     @Volatile var networkMode: String = "funnel" // "funnel" | "tailnet"
     @Volatile var pendingUserReason: String? = null
     @Volatile var onUserHandoff: ((String?) -> Unit)? = null
+    @Volatile var tabController: TabController? = null
 
     val consoleLogs = CopyOnWriteArrayList<String>()
 
@@ -49,6 +50,26 @@ object BridgeHub {
     }
 
     fun serverLogLines(): List<String> = serverLogBuffer.toList()
+}
+
+data class TabInfo(
+    val tabId: String,
+    val active: Boolean,
+    val url: String,
+    val title: String,
+)
+
+/**
+ * Real multi-tab control, implemented by MainActivity (each tab owns its own
+ * WebView + engine; BridgeHub.engine always points at the active tab).
+ * Implementations marshal to the Android main thread themselves.
+ */
+interface TabController {
+    fun listTabs(): List<TabInfo>
+    /** Opens a new tab (optionally navigating to [url]); returns its tab id, or null on failure. */
+    fun openTab(url: String?): String?
+    fun switchTab(tabId: String): Boolean
+    fun closeTab(tabId: String): Boolean
 }
 
 /**
@@ -237,21 +258,71 @@ class LocalRpcServer(
             }
             "browser_tabs" -> {
                 val action = args.optString("action", "list")
-                if (action == "new") {
-                    val url = args.optString("url")
-                    if (url.isNotEmpty()) {
-                        val out = engine.navigate(url)
-                        return outcomeJson(out).put("tab_id", "tab_1")
+                val controller = BridgeHub.tabController
+                fun tabsJson(): JSONArray {
+                    val arr = JSONArray()
+                    val list = controller?.listTabs() ?: listOf(
+                        TabInfo("tab_1", true, engine.currentUrl, engine.currentTitle),
+                    )
+                    for (t in list) {
+                        arr.put(
+                            JSONObject()
+                                .put("tab_id", t.tabId)
+                                .put("active", t.active)
+                                .put("url", t.url)
+                                .put("title", t.title),
+                        )
                     }
+                    return arr
                 }
-                val tabs = JSONArray().put(
-                    JSONObject()
-                        .put("tab_id", "tab_1")
-                        .put("active", true)
-                        .put("url", engine.currentUrl)
-                        .put("title", engine.currentTitle),
-                )
-                JSONObject().put("outcome", "sent").put("tabs", tabs)
+                when (action) {
+                    "new" -> {
+                        val url = args.optString("url")
+                        if (url.isNotEmpty()) {
+                            // New-tab URLs go through the same Traffic Sandbox
+                            // check as any other navigation.
+                            val blocked = guard?.checkUrl(url)
+                            if (blocked != null) {
+                                return JSONObject()
+                                    .put("outcome", "not_sent")
+                                    .put("error_code", blocked)
+                                    .put("hint", "Blocked by Aibrows Traffic Sandbox")
+                            }
+                        }
+                        val tabId = controller?.openTab(url.ifEmpty { null })
+                        if (tabId == null) {
+                            JSONObject()
+                                .put("outcome", "not_sent")
+                                .put("error_code", "tab_open_failed")
+                                .put("hint", "Could not open a new tab.")
+                        } else {
+                            JSONObject().put("outcome", "sent").put("tab_id", tabId).put("tabs", tabsJson())
+                        }
+                    }
+                    "switch" -> {
+                        val tabId = args.optString("tab_id")
+                        if (controller?.switchTab(tabId) == true) {
+                            JSONObject().put("outcome", "sent").put("tab_id", tabId).put("tabs", tabsJson())
+                        } else {
+                            JSONObject()
+                                .put("outcome", "not_sent")
+                                .put("error_code", "tab_not_found")
+                                .put("hint", "No tab with id '$tabId'. Call browser_tabs list first.")
+                        }
+                    }
+                    "close" -> {
+                        val tabId = args.optString("tab_id")
+                        if (controller?.closeTab(tabId) == true) {
+                            JSONObject().put("outcome", "sent").put("tab_id", tabId).put("tabs", tabsJson())
+                        } else {
+                            JSONObject()
+                                .put("outcome", "not_sent")
+                                .put("error_code", "tab_not_found")
+                                .put("hint", "No tab with id '$tabId'. Call browser_tabs list first.")
+                        }
+                    }
+                    else -> JSONObject().put("outcome", "sent").put("tabs", tabsJson())
+                }
             }
             "browser_wait" -> {
                 val targetText = args.optString("text")
