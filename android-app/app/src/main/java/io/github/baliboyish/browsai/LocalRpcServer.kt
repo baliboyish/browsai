@@ -28,6 +28,8 @@ object BridgeHub {
     @Volatile var pendingUserReason: String? = null
     @Volatile var onUserHandoff: ((String?) -> Unit)? = null
     @Volatile var tabController: TabController? = null
+    /** Re-binds [engine] from the live activity; true when recovered. */
+    @Volatile var onEngineNeeded: (() -> Boolean)? = null
 
     val consoleLogs = CopyOnWriteArrayList<String>()
 
@@ -160,7 +162,7 @@ class LocalRpcServer(
     }
 
     private fun dispatch(name: String, args: JSONObject): JSONObject {
-        val engine = BridgeHub.engine
+        var engineRef = BridgeHub.engine
         val guard = BridgeHub.trafficGuard
 
         if (name == "browser_status") {
@@ -168,8 +170,9 @@ class LocalRpcServer(
                 .put("outcome", "sent")
                 .put("mode", BridgeHub.networkMode)
                 .put("paused", BridgeHub.paused)
-                .put("url", engine?.currentUrl ?: "")
-                .put("title", engine?.currentTitle ?: "")
+                .put("url", engineRef?.currentUrl ?: "")
+                .put("title", engineRef?.currentTitle ?: "")
+                .put("engine_ready", engineRef != null)
                 .put("pending_user_reason", BridgeHub.pendingUserReason ?: JSONObject.NULL)
                 .put("policy_mode", guard?.mode?.name?.lowercase() ?: "open_with_guard")
         }
@@ -181,12 +184,27 @@ class LocalRpcServer(
                 .put("hint", "Aibrows is paused on the phone.")
         }
 
-        if (engine == null) {
-            return JSONObject()
-                .put("outcome", "not_sent")
-                .put("error_code", "engine_not_ready")
-                .put("hint", "Open Aibrows's Browser tab once.")
+        if (engineRef == null) {
+            // Try to recover automatically (activity alive but binding lost)
+            // before giving up; only a destroyed activity stays not-ready,
+            // and reopening Aibrows restores tabs + engine together.
+            val recovered = try {
+                BridgeHub.onEngineNeeded?.invoke() == true
+            } catch (_: Exception) {
+                false
+            }
+            engineRef = BridgeHub.engine
+            if (!recovered || engineRef == null) {
+                return JSONObject()
+                    .put("outcome", "not_sent")
+                    .put("error_code", "engine_not_ready")
+                    .put("hint", "Reopen Aibrows once; tabs and engine are restored automatically.")
+            }
         }
+        val engine = engineRef ?: return JSONObject()
+            .put("outcome", "not_sent")
+            .put("error_code", "engine_not_ready")
+            .put("hint", "Reopen Aibrows once; tabs and engine are restored automatically.")
 
         return when (name) {
             "browser_navigate" -> {
@@ -233,7 +251,10 @@ class LocalRpcServer(
             "browser_screenshot" -> {
                 val b64 = engine.captureScreenshotBase64(args.optInt("max_width", 720), args.optInt("quality", 75))
                 if (b64 == null) {
-                    JSONObject().put("outcome", "not_sent").put("error_code", "no_surface")
+                    JSONObject()
+                        .put("outcome", "not_sent")
+                        .put("error_code", "no_surface")
+                        .put("hint", "WebView could not draw yet; retry after the page finishes loading.")
                 } else {
                     JSONObject().put("outcome", "sent").put("mime_type", "image/jpeg").put("data_base64", b64)
                 }
