@@ -276,14 +276,19 @@ class LocalRpcServer(
                 if (res == null) handleEngineTimeout() else outcomeJson(res)
             }
             "browser_screenshot" -> {
-                val b64 = engine.captureScreenshotBase64(args.optInt("max_width", 720), args.optInt("quality", 75))
-                if (b64 == null) {
-                    JSONObject()
-                        .put("outcome", "not_sent")
-                        .put("error_code", "no_surface")
-                        .put("hint", "WebView could not draw yet; retry after the page finishes loading.")
-                } else {
-                    JSONObject().put("outcome", "sent").put("mime_type", "image/jpeg").put("data_base64", b64)
+                when (val shot = engine.captureScreenshotResult(args.optInt("max_width", 720), args.optInt("quality", 75))) {
+                    is WebViewEngine.ScreenshotResult.Ok ->
+                        JSONObject().put("outcome", "sent").put("mime_type", "image/jpeg").put("data_base64", shot.base64)
+                    is WebViewEngine.ScreenshotResult.BlankFrame ->
+                        JSONObject()
+                            .put("outcome", "not_sent")
+                            .put("error_code", "blank_frame")
+                            .put("hint", "WebView rendered a uniform blank frame after retries; wait briefly for the page to finish painting and retry.")
+                    is WebViewEngine.ScreenshotResult.NoSurface ->
+                        JSONObject()
+                            .put("outcome", "not_sent")
+                            .put("error_code", "no_surface")
+                            .put("hint", "WebView could not draw yet; retry after the page finishes loading.")
                 }
             }
             "browser_network_log" -> {
@@ -306,6 +311,12 @@ class LocalRpcServer(
             }
             "browser_tabs" -> {
                 val action = args.optString("action", "list")
+                if (BridgeHub.tabController == null) {
+                    try {
+                        BridgeHub.onEngineNeeded?.invoke()
+                    } catch (_: Exception) {
+                    }
+                }
                 val controller = BridgeHub.tabController
                 fun tabsJson(): JSONArray {
                     val arr = JSONArray()

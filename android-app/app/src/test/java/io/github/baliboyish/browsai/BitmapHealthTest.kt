@@ -41,4 +41,18 @@ class BitmapHealthTest {
         }
         assertFalse(BitmapHealth.isUniformBlank(pixels, 64, 64))
     }
+
+    @Test
+    fun denseGridDetectsThinContentStripOnTallViewport() {
+        val w = 320
+        val h = 640
+        val pixels = IntArray(w * h) { 0xFFFFFFFF.toInt() }
+        // Draw a thin horizontal band between sparse 16x16 rows (y = 20..29).
+        for (y in 20 until 30) {
+            for (x in 40 until 200) {
+                pixels[y * w + x] = 0xFF111827.toInt()
+            }
+        }
+        assertFalse(BitmapHealth.isUniformBlank(pixels, w, h))
+    }
 }

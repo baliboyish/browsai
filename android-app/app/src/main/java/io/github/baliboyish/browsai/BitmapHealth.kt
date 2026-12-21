@@ -9,7 +9,7 @@ import kotlin.math.abs
  */
 object BitmapHealth {
     /**
-     * Samples a grid of up to ~16x16 pixels across [pixels] (ARGB_8888).
+     * Samples a grid of up to ~64x64 pixels across [pixels] (ARGB_8888).
      * Returns true if the frame is empty or visually uniform (every sampled
      * pixel is within [channelTolerance] of the first sampled pixel).
      */
@@ -20,8 +20,8 @@ object BitmapHealth {
         channelTolerance: Int = 4,
     ): Boolean {
         if (width <= 0 || height <= 0 || pixels.size < width * height) return true
-        val stepX = (width / 16).coerceAtLeast(1)
-        val stepY = (height / 16).coerceAtLeast(1)
+        val stepX = (width / 64).coerceAtLeast(1)
+        val stepY = (height / 64).coerceAtLeast(1)
         val ref = pixels[0]
         val refA = (ref ushr 24) and 0xFF
         val refR = (ref ushr 16) and 0xFF
