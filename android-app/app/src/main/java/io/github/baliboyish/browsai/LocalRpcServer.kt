@@ -61,19 +61,21 @@ data class TabInfo(
     val active: Boolean,
     val url: String,
     val title: String,
+    val desktopMode: Boolean = false,
 )
 
 /**
- * Real multi-tab control, implemented by MainActivity (each tab owns its own
- * WebView + engine; BridgeHub.engine always points at the active tab).
+ * Real multi-tab control, implemented by BrowserSessionManager (each tab owns
+ * its own WebView + engine; BridgeHub.engine always points at the active tab).
  * Implementations marshal to the Android main thread themselves.
  */
 interface TabController {
     fun listTabs(): List<TabInfo>
     /** Opens a new tab (optionally navigating to [url]); returns its tab id, or null on failure. */
-    fun openTab(url: String?): String?
+    fun openTab(url: String?, desktopMode: Boolean = false): String?
     fun switchTab(tabId: String): Boolean
     fun closeTab(tabId: String): Boolean
+    fun setDesktopMode(tabId: String?, enabled: Boolean): Boolean
 }
 
 /**
@@ -176,6 +178,7 @@ class LocalRpcServer(
                 engineRef = BridgeHub.engine
             }
             val tabs = BridgeHub.tabController?.listTabs()
+            val activeTab = tabs?.firstOrNull { it.active }
             return JSONObject()
                 .put("outcome", "sent")
                 .put("mode", BridgeHub.networkMode)
@@ -183,8 +186,9 @@ class LocalRpcServer(
                 .put("url", engineRef?.currentUrl ?: "")
                 .put("title", engineRef?.currentTitle ?: "")
                 .put("engine_ready", engineRef != null)
+                .put("desktop_mode", activeTab?.desktopMode ?: (engineRef?.desktopMode == true))
                 .put("tab_count", tabs?.size ?: if (engineRef != null) 1 else 0)
-                .put("active_tab_id", tabs?.firstOrNull { it.active }?.tabId ?: JSONObject.NULL)
+                .put("active_tab_id", activeTab?.tabId ?: JSONObject.NULL)
                 .put("pending_user_reason", BridgeHub.pendingUserReason ?: JSONObject.NULL)
                 .put("policy_mode", guard?.mode?.name?.lowercase() ?: "open_with_guard")
         }
@@ -321,7 +325,7 @@ class LocalRpcServer(
                 fun tabsJson(): JSONArray {
                     val arr = JSONArray()
                     val list = controller?.listTabs() ?: listOf(
-                        TabInfo("tab_1", true, engine.currentUrl, engine.currentTitle),
+                        TabInfo("tab_1", true, engine.currentUrl, engine.currentTitle, engine.desktopMode),
                     )
                     for (t in list) {
                         arr.put(
@@ -329,7 +333,8 @@ class LocalRpcServer(
                                 .put("tab_id", t.tabId)
                                 .put("active", t.active)
                                 .put("url", t.url)
-                                .put("title", t.title),
+                                .put("title", t.title)
+                                .put("desktop_mode", t.desktopMode),
                         )
                     }
                     return arr
@@ -337,6 +342,7 @@ class LocalRpcServer(
                 when (action) {
                     "new" -> {
                         val url = args.optString("url")
+                        val desktopMode = args.optBoolean("desktop_mode", false)
                         if (url.isNotEmpty()) {
                             // New-tab URLs go through the same Traffic Sandbox
                             // check as any other navigation.
@@ -348,7 +354,7 @@ class LocalRpcServer(
                                     .put("hint", "Blocked by Aibrows Traffic Sandbox")
                             }
                         }
-                        val tabId = controller?.openTab(url.ifEmpty { null })
+                        val tabId = controller?.openTab(url.ifEmpty { null }, desktopMode)
                         if (tabId == null) {
                             JSONObject()
                                 .put("outcome", "not_sent")
@@ -378,6 +384,21 @@ class LocalRpcServer(
                                 .put("outcome", "not_sent")
                                 .put("error_code", "tab_not_found")
                                 .put("hint", "No tab with id '$tabId'. Call browser_tabs list first.")
+                        }
+                    }
+                    "desktop_mode" -> {
+                        val tabId = args.optString("tab_id").takeIf { it.isNotBlank() }
+                        val enabled = args.optBoolean("desktop_mode", true)
+                        if (controller?.setDesktopMode(tabId, enabled) == true) {
+                            JSONObject()
+                                .put("outcome", "sent")
+                                .put("desktop_mode", enabled)
+                                .put("tabs", tabsJson())
+                        } else {
+                            JSONObject()
+                                .put("outcome", "not_sent")
+                                .put("error_code", "tab_not_found")
+                                .put("hint", "Target tab not found. Call browser_tabs list first.")
                         }
                     }
                     else -> JSONObject().put("outcome", "sent").put("tabs", tabsJson())
@@ -451,6 +472,7 @@ class LocalRpcServer(
             .apply {
                 if (o.errorCode != null) put("error_code", o.errorCode)
                 if (o.hint != null) put("hint", o.hint)
+                if (o.value != null) put("value", o.value)
             }
     }
 

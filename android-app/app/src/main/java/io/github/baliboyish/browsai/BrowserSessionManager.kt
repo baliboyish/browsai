@@ -55,6 +55,8 @@ object BrowserSessionManager : TabController {
         var lastKnownUrl: String = ""
         var lastKnownTitle: String = ""
         var needsInitialLoad: Boolean = false
+        var desktopMode: Boolean = false
+        var defaultUserAgent: String = ""
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -109,7 +111,7 @@ object BrowserSessionManager : TabController {
                     active.webView.loadUrl(active.lastKnownUrl)
                 }
                 if (uiHost == null) {
-                    preMeasureOffscreenLocked(active.webView)
+                    preMeasureOffscreenLocked(active.webView, active.desktopMode)
                 }
                 active.webView.onResume()
                 active.webView.resumeTimers()
@@ -152,7 +154,7 @@ object BrowserSessionManager : TabController {
             }
             // Keep active tab WebView timers/rendering alive for background MCP calls.
             activeTabOrNullLocked()?.let {
-                preMeasureOffscreenLocked(it.webView)
+                preMeasureOffscreenLocked(it.webView, it.desktopMode)
                 it.webView.onResume()
                 it.webView.resumeTimers()
                 BridgeHub.engine = it.engine
@@ -244,7 +246,7 @@ object BrowserSessionManager : TabController {
         return if (completed) cachedTabs else cachedTabs
     }
 
-    override fun openTab(url: String?): String? {
+    override fun openTab(url: String?, desktopMode: Boolean): String? {
         val app = appContext ?: return null
         if (!initialized) {
             ensureInitialized(app)
@@ -252,7 +254,7 @@ object BrowserSessionManager : TabController {
         var id: String? = null
         runOnMainBlocking(timeoutMs = 8_000) {
             try {
-                val tab = createTabLocked(app)
+                val tab = createTabLocked(app, desktopMode = desktopMode)
                 if (!url.isNullOrEmpty()) tab.lastKnownUrl = url
                 browserTabs.add(tab)
                 activateTabLocked(tab)
@@ -266,6 +268,47 @@ object BrowserSessionManager : TabController {
             }
         }
         return id
+    }
+
+    override fun setDesktopMode(tabId: String?, enabled: Boolean): Boolean =
+        setTabDesktopMode(tabId, enabled, reload = true)
+
+    fun setTabDesktopMode(tabId: String?, enabled: Boolean, reload: Boolean = true): Boolean {
+        val app = appContext ?: return false
+        if (!initialized) {
+            ensureInitialized(app)
+        }
+        var ok = false
+        runOnMainBlocking(timeoutMs = 8_000) {
+            val tab = if (tabId.isNullOrBlank()) {
+                activeTabOrNullLocked()
+            } else {
+                browserTabs.firstOrNull { it.id == tabId }
+            } ?: return@runOnMainBlocking
+            val changed = tab.desktopMode != enabled
+            tab.desktopMode = enabled
+            applyDesktopModeLocked(tab)
+            refreshCachedTabsLocked()
+            persistTabsLocked()
+            if (tab.id == activeBrowserTabId) {
+                uiHost?.onActiveTabChanged(tab)
+            }
+            uiHost?.onTabsChanged()
+            if (reload && (changed || tab.needsInitialLoad)) {
+                val current = tab.webView.url?.takeIf { it.isNotEmpty() && it != "about:blank" }
+                val clean = BrowserTabStore.sanitizeUrlForPersistence(current ?: tab.lastKnownUrl)
+                if (clean.isNotEmpty() && trafficGuard.checkUrl(clean) == null) {
+                    tab.needsInitialLoad = false
+                    if (current != null) {
+                        tab.webView.reload()
+                    } else {
+                        tab.webView.loadUrl(clean)
+                    }
+                }
+            }
+            ok = true
+        }
+        return ok
     }
 
     override fun switchTab(tabId: String): Boolean {
@@ -320,7 +363,7 @@ object BrowserSessionManager : TabController {
             }
         }
         if (uiHost == null) {
-            preMeasureOffscreenLocked(tab.webView)
+            preMeasureOffscreenLocked(tab.webView, tab.desktopMode)
         }
         tab.webView.onResume()
         tab.webView.resumeTimers()
@@ -331,7 +374,11 @@ object BrowserSessionManager : TabController {
         persistTabsLocked()
     }
 
-    private fun createTabLocked(app: Context, restoredId: String? = null): BrowserTab {
+    private fun createTabLocked(
+        app: Context,
+        restoredId: String? = null,
+        desktopMode: Boolean = false,
+    ): BrowserTab {
         if (!wholeDocDrawEnabled) {
             wholeDocDrawEnabled = true
             try {
@@ -346,17 +393,55 @@ object BrowserSessionManager : TabController {
         val wrapper = MutableContextWrapper(hostContext ?: app)
         lateinit var tabRef: BrowserTab
         val webView = buildWebViewLocked(wrapper) { tabRef }
-        if (uiHost == null) {
-            preMeasureOffscreenLocked(webView)
+        val defaultUa = webView.settings.userAgentString.orEmpty()
+        tabRef = BrowserTab(tabId, wrapper, webView, WebViewEngine(webView, trafficGuard)).apply {
+            this.desktopMode = desktopMode
+            this.defaultUserAgent = defaultUa
         }
-        tabRef = BrowserTab(tabId, wrapper, webView, WebViewEngine(webView, trafficGuard))
+        applyDesktopModeLocked(tabRef)
+        if (uiHost == null) {
+            preMeasureOffscreenLocked(webView, desktopMode)
+        }
         return tabRef
     }
 
-    private fun preMeasureOffscreenLocked(webView: WebView) {
-        if (webView.width <= 0 || webView.height <= 0) {
-            val w = 1080
-            val h = 1920
+    private fun applyDesktopModeLocked(tab: BrowserTab) {
+        val settings = tab.webView.settings
+        if (tab.defaultUserAgent.isEmpty()) {
+            tab.defaultUserAgent = settings.userAgentString.orEmpty()
+        }
+        if (tab.desktopMode) {
+            settings.userAgentString = DesktopModeConfig.desktopUserAgent(tab.defaultUserAgent)
+            settings.useWideViewPort = true
+            settings.loadWithOverviewMode = true
+            settings.setSupportZoom(true)
+            settings.builtInZoomControls = true
+            settings.displayZoomControls = false
+        } else {
+            if (tab.defaultUserAgent.isNotEmpty()) {
+                settings.userAgentString = tab.defaultUserAgent
+            }
+            settings.useWideViewPort = false
+            settings.loadWithOverviewMode = false
+            settings.setSupportZoom(true)
+            settings.builtInZoomControls = true
+            settings.displayZoomControls = false
+            tab.webView.setInitialScale(0)
+        }
+        tab.engine.desktopMode = tab.desktopMode
+        if (uiHost == null) {
+            preMeasureOffscreenLocked(tab.webView, tab.desktopMode, forceResize = true)
+        }
+    }
+
+    private fun preMeasureOffscreenLocked(
+        webView: WebView,
+        desktopMode: Boolean = false,
+        forceResize: Boolean = false,
+    ) {
+        val w = if (desktopMode) DesktopModeConfig.DESKTOP_OFFSCREEN_WIDTH else DesktopModeConfig.MOBILE_OFFSCREEN_WIDTH
+        val h = if (desktopMode) DesktopModeConfig.DESKTOP_OFFSCREEN_HEIGHT else DesktopModeConfig.MOBILE_OFFSCREEN_HEIGHT
+        if (forceResize || webView.width <= 0 || webView.height <= 0) {
             webView.measure(
                 View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY),
@@ -373,6 +458,7 @@ object BrowserSessionManager : TabController {
                 url = tab.webView.url?.takeIf { it.isNotEmpty() && it != "about:blank" }
                     ?: tab.lastKnownUrl,
                 title = tab.webView.title?.takeIf { it.isNotBlank() } ?: tab.lastKnownTitle,
+                desktopMode = tab.desktopMode,
             )
         }
     }
@@ -388,8 +474,10 @@ object BrowserSessionManager : TabController {
         } catch (_: Exception) {
         }
         val newWebView = buildWebViewLocked(tab.contextWrapper) { tab }
+        tab.defaultUserAgent = newWebView.settings.userAgentString.orEmpty()
         tab.webView = newWebView
         tab.engine = WebViewEngine(newWebView, trafficGuard)
+        applyDesktopModeLocked(tab)
         newWebView.onResume()
         newWebView.resumeTimers()
         if (reloadLastUrl) {
@@ -438,6 +526,9 @@ object BrowserSessionManager : TabController {
                         tab.lastKnownUrl = url
                     }
                     tab.lastKnownTitle = view?.title ?: tab.lastKnownTitle
+                    if (tab.desktopMode && view != null) {
+                        view.evaluateJavascript(DesktopModeConfig.buildViewportOverrideScript(), null)
+                    }
                     refreshCachedTabsLocked()
                     persistTabsLocked()
                     uiHost?.onTabsChanged()
@@ -515,7 +606,8 @@ object BrowserSessionManager : TabController {
                     JSONObject()
                         .put("id", tab.id)
                         .put("url", BrowserTabStore.sanitizeUrlForPersistence(rawUrl))
-                        .put("title", tab.webView.title?.takeIf { it.isNotBlank() } ?: tab.lastKnownTitle),
+                        .put("title", tab.webView.title?.takeIf { it.isNotBlank() } ?: tab.lastKnownTitle)
+                        .put("desktop_mode", tab.desktopMode),
                 )
             }
             app.getSharedPreferences(TAB_PREFS, Context.MODE_PRIVATE).edit()
@@ -543,7 +635,12 @@ object BrowserSessionManager : TabController {
         for (i in 0 until minOf(arr.length(), MAX_RESTORED_TABS)) {
             val obj = arr.optJSONObject(i) ?: continue
             val savedId = obj.optString("id")
-            val tab = createTabLocked(app, savedId.takeIf { id -> browserTabs.none { it.id == id } })
+            val desktopMode = obj.optBoolean("desktop_mode", false)
+            val tab = createTabLocked(
+                app,
+                restoredId = savedId.takeIf { id -> browserTabs.none { it.id == id } },
+                desktopMode = desktopMode,
+            )
             tab.lastKnownTitle = obj.optString("title")
             val url = BrowserTabStore.sanitizeUrlForPersistence(obj.optString("url"))
             tab.lastKnownUrl = url

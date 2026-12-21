@@ -35,6 +35,7 @@ class WebViewEngine(
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var cachedUrl: String = ""
     @Volatile private var cachedTitle: String = ""
+    @Volatile var desktopMode: Boolean = false
 
     override val currentUrl: String
         get() {
@@ -190,7 +191,17 @@ class WebViewEngine(
                   }
                 }
               }
-              return JSON.stringify({ outcome: 'sent' });
+              const isPwd = tag === 'input' && (el.type || '').toLowerCase() === 'password';
+              const auto = (el.autocomplete || '').toLowerCase();
+              const isSensitive = isPwd ||
+                  auto === 'cc-number' ||
+                  auto === 'cc-csc' ||
+                  auto.startsWith('cc-exp') ||
+                  auto === 'one-time-code';
+              const resultingValue = isSensitive
+                  ? '[REDACTED]'
+                  : (isField ? String(el.value == null ? '' : el.value) : String(el.innerText || el.textContent || '').trim()).slice(0, 200);
+              return JSON.stringify({ outcome: 'sent', value: resultingValue });
             })();
         """.trimIndent()
         main.post {
@@ -205,6 +216,11 @@ class WebViewEngine(
                         outcome = json?.optString("outcome", "unknown") ?: "unknown",
                         errorCode = json?.optString("error_code")?.takeIf { it.isNotEmpty() },
                         hint = json?.optString("hint")?.takeIf { it.isNotEmpty() },
+                        value = if (json != null && json.has("value") && !json.isNull("value")) {
+                            json.optString("value")
+                        } else {
+                            null
+                        },
                     ),
                 )
             }
@@ -428,13 +444,32 @@ class WebViewEngine(
         val deadline = System.currentTimeMillis() + maxWaitMs
         while (System.currentTimeMillis() < deadline) {
             val progress = onMainSyncOrNull(timeoutMs = 1_500) { webView.progress } ?: 100
-            if (progress >= 100 || progress == 0) break
+            if (progress >= 100) {
+                val readyState = evaluateReadyState(timeoutMs = 800)
+                if (readyState == "complete" || readyState == "interactive" || readyState == null) break
+            }
             try {
                 Thread.sleep(200)
             } catch (_: InterruptedException) {
                 break
             }
         }
+    }
+
+    private fun evaluateReadyState(timeoutMs: Long): String? {
+        val latch = CountDownLatch(1)
+        val ref = AtomicReference<String?>(null)
+        main.post {
+            try {
+                webView.evaluateJavascript("document.readyState") { raw ->
+                    ref.set(unescapeJsString(raw))
+                    latch.countDown()
+                }
+            } catch (_: Exception) {
+                latch.countDown()
+            }
+        }
+        return if (latch.await(timeoutMs, TimeUnit.MILLISECONDS)) ref.get() else null
     }
 
     /**
@@ -564,9 +599,15 @@ class WebViewEngine(
             main.post {
                 try {
                     prevLayer.set(webView.layerType)
+                    webView.setWillNotDraw(false)
                     webView.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
                     ensureMeasuredLocked()
                     webView.requestLayout()
+                    // Nudge scroll by 1px and back to force Chromium software
+                    // rasterization on detached background WebViews (plain pages
+                    // without <canvas> elements).
+                    webView.scrollBy(0, 1)
+                    webView.scrollBy(0, -1)
                     webView.invalidate()
                     webView.postVisualStateCallback(
                         System.nanoTime(),
@@ -580,7 +621,7 @@ class WebViewEngine(
                     ready.countDown()
                 }
             }
-            ready.await(300, TimeUnit.MILLISECONDS)
+            ready.await(350, TimeUnit.MILLISECONDS)
             return onMainSyncOrNull(timeoutMs = 10_000) {
                 try {
                     val (w, h) = ensureMeasuredLocked()
@@ -596,6 +637,7 @@ class WebViewEngine(
         return onMainSyncOrNull(timeoutMs = 10_000) {
             webView.onResume()
             webView.resumeTimers()
+            webView.setWillNotDraw(false)
             val (w, h) = ensureMeasuredLocked()
             val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bmp)
@@ -607,9 +649,11 @@ class WebViewEngine(
     private fun ensureMeasuredLocked(): Pair<Int, Int> {
         var w = webView.width
         var h = webView.height
+        val targetW = if (desktopMode) DesktopModeConfig.DESKTOP_OFFSCREEN_WIDTH else DesktopModeConfig.MOBILE_OFFSCREEN_WIDTH
+        val targetH = if (desktopMode) DesktopModeConfig.DESKTOP_OFFSCREEN_HEIGHT else DesktopModeConfig.MOBILE_OFFSCREEN_HEIGHT
         if (w <= 0 || h <= 0) {
-            w = 1080
-            h = 1920
+            w = targetW
+            h = targetH
             webView.measure(
                 View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY),

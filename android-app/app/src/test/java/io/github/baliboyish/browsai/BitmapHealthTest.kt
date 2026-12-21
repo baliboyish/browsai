@@ -55,4 +55,19 @@ class BitmapHealthTest {
         }
         assertFalse(BitmapHealth.isUniformBlank(pixels, w, h))
     }
+
+    @Test
+    fun minimalistPlainPageWithSubtleCardAndThinTextIsNotBlank() {
+        val w = 1080
+        val h = 1920
+        // Light gray #F0F0F2 background like example.com with a subtle white card
+        // and a thin 12px text strip.
+        val pixels = IntArray(w * h) { 0xFFF0F0F2.toInt() }
+        for (y in 200 until 212) {
+            for (x in 180 until 420) {
+                pixels[y * w + x] = 0xFF222222.toInt()
+            }
+        }
+        assertFalse(BitmapHealth.isUniformBlank(pixels, w, h))
+    }
 }

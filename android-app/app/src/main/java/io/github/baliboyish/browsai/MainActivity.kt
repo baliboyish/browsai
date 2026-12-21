@@ -196,6 +196,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var handoffBanner: LinearLayout
     private lateinit var handoffText: TextView
     private lateinit var urlInput: EditText
+    private lateinit var desktopModeBtn: TextView
     private lateinit var bridgeLogText: TextView
     private lateinit var refreshLogIcon: TextView
 
@@ -1412,9 +1413,37 @@ class MainActivity : AppCompatActivity() {
             isAllCaps = false
             setTextColor(Color.WHITE)
             background = roundRect(colGreen, colGreen, 12)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { rightMargin = dp(6) }
             setOnClickListener { submitBrowserAddress() }
         }
         urlBar.addView(goBtn)
+        desktopModeBtn = TextView(this).apply {
+            text = "PC"
+            textSize = 11f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            contentDescription = "Desktop mode"
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+            setOnClickListener {
+                val active = BrowserSessionManager.activeTabSnapshot() ?: return@setOnClickListener
+                val next = !active.desktopMode
+                BrowserSessionManager.setTabDesktopMode(active.id, next, reload = true)
+                updateDesktopModeButton(active)
+                Toast.makeText(
+                    this@MainActivity,
+                    if (next) "Desktop mode ON (reloading)" else "Mobile mode ON (reloading)",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+        urlBar.addView(desktopModeBtn)
         col.addView(urlBar)
 
         // Browser tab strip: chip tap = switch, x = close, + = new tab.
@@ -2047,6 +2076,7 @@ class MainActivity : AppCompatActivity() {
     // --- Browser multi-tab UI helpers (backed by BrowserSessionManager) ---
 
     private fun attachActiveBrowserTab(tab: BrowserSessionManager.BrowserTab? = BrowserSessionManager.activeTabSnapshot()) {
+        updateDesktopModeButton(tab)
         if (!::webFrame.isInitialized || tab == null) return
         if (tab.webView.parent === webFrame && webFrame.childCount == 1) return
         webFrame.removeAllViews()
@@ -2054,10 +2084,24 @@ class MainActivity : AppCompatActivity() {
         webFrame.addView(tab.webView)
     }
 
+    private fun updateDesktopModeButton(tab: BrowserSessionManager.BrowserTab? = BrowserSessionManager.activeTabSnapshot()) {
+        if (!::desktopModeBtn.isInitialized) return
+        val enabled = tab?.desktopMode == true
+        desktopModeBtn.text = if (enabled) "PC ✓" else "PC"
+        desktopModeBtn.setTextColor(if (enabled) Color.WHITE else colDim)
+        desktopModeBtn.background = roundRect(
+            if (enabled) colGreen else colSurface,
+            if (enabled) colGreen else colStrokeStrong,
+            12,
+        )
+        desktopModeBtn.contentDescription = if (enabled) "Desktop mode on" else "Desktop mode off"
+    }
+
     private fun renderBrowserTabStrip() {
         if (!::tabStrip.isInitialized) return
         val tabs = BrowserSessionManager.allTabsSnapshot()
         val activeId = BrowserSessionManager.activeTabId()
+        updateDesktopModeButton(tabs.firstOrNull { it.id == activeId })
         tabStrip.removeAllViews()
         for (tab in tabs) {
             val isActive = tab.id == activeId
@@ -2082,10 +2126,11 @@ class MainActivity : AppCompatActivity() {
                 } catch (_: Exception) {
                     null
                 }
-                text = tab.webView.title?.takeIf { it.isNotBlank() }?.take(18)
+                val baseTitle = tab.webView.title?.takeIf { it.isNotBlank() }?.take(18)
                     ?: tab.lastKnownTitle.takeIf { it.isNotBlank() }?.take(18)
                     ?: host?.take(18)
                     ?: "New tab"
+                text = if (tab.desktopMode) "[PC] $baseTitle" else baseTitle
                 textSize = 11f
                 setTextColor(if (isActive) colText else colDim)
                 maxLines = 1

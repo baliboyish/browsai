@@ -69,6 +69,7 @@ object SnapshotJs {
                   const ref = 'g' + gen + '_' + (++refSeq);
                   window.__browsaiRefs[ref] = el;
                   const tag = el.tagName.toLowerCase();
+                  const role = (el.getAttribute('role') || '').toLowerCase();
                   const isPwd = tag === 'input' && (el.type || '').toLowerCase() === 'password';
                   const auto = (el.autocomplete || '').toLowerCase();
                   const isSensitive = isPwd ||
@@ -76,6 +77,26 @@ object SnapshotJs {
                       auto === 'cc-csc' ||
                       auto.startsWith('cc-exp') ||
                       auto === 'one-time-code';
+                  const isContentEditable = el.isContentEditable === true ||
+                      el.getAttribute('contenteditable') === '' ||
+                      el.getAttribute('contenteditable') === 'true' ||
+                      el.getAttribute('contenteditable') === 'plaintext-only';
+                  const isFormField = tag === 'input' || tag === 'textarea' || tag === 'select';
+                  const isEditable = isFormField || isContentEditable ||
+                      role === 'textbox' || role === 'searchbox' || role === 'combobox';
+                  let currentValue = undefined;
+                  if (isEditable) {
+                    if (isSensitive) {
+                      currentValue = '[REDACTED]';
+                    } else if (tag === 'select') {
+                      const opt = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
+                      currentValue = (opt ? (opt.text || opt.value) : (el.value || '')).trim().slice(0, 200);
+                    } else if (isFormField) {
+                      currentValue = String(el.value == null ? '' : el.value).slice(0, 200);
+                    } else {
+                      currentValue = String(el.innerText || el.textContent || '').trim().slice(0, 200);
+                    }
+                  }
                   const label = isSensitive ? '[REDACTED]' : (el.getAttribute('aria-label') || el.innerText || el.placeholder || el.getAttribute('data-placeholder') || el.value || '').trim().slice(0, 80);
                   nodes.push({
                     ref,
@@ -83,6 +104,7 @@ object SnapshotJs {
                     role: el.getAttribute('role') || undefined,
                     type: el.type || undefined,
                     text: label,
+                    value: currentValue,
                     href: tag === 'a' ? (el.getAttribute('href') || undefined) : undefined,
                     in_viewport: inViewport,
                     checked: el.checked || undefined,
