@@ -104,37 +104,47 @@ class MainActivity : AppCompatActivity() {
     private val bgExec = Executors.newSingleThreadExecutor()
     private var polling = false
 
-    private val trafficGuard = TrafficGuard()
+    private val trafficGuard: TrafficGuard get() = BrowserSessionManager.trafficGuard
 
-    // --- Browser multi-tab ---
-    // Each tab owns its WebView + engine; only the active tab's WebView is
-    // attached to webFrame, and BridgeHub.engine always points at the
-    // active tab so MCP tools act on what the user sees.
-    private class BrowserTab(val id: String, val webView: WebView, val engine: WebViewEngine) {
-        // Last committed URL/title, kept so persistence and the tab strip
-        // still know where a tab belongs while its page is (re)loading.
-        var lastKnownUrl: String = ""
-        var lastKnownTitle: String = ""
-    }
-    private val browserTabs = mutableListOf<BrowserTab>()
-    private var activeBrowserTabId: String = ""
-    private var nextBrowserTabSeq = 1
-    // Lets the RPC layer re-bind BridgeHub.engine automatically instead of
-    // staying engine_not_ready until the user opens the Browser tab.
-    private val engineRecovery: () -> Boolean = {
-        if (browserTabs.isEmpty()) {
-            false
-        } else {
-            BridgeHub.engine = activeBrowserTab().engine
-            BridgeHub.tabController = tabController
-            runOnUiThread { attachActiveBrowserTab() }
-            true
-        }
-    }
+    // --- Browser multi-tab UI host ---
+    // BrowserSessionManager owns all WebViews and engines at Application/Service
+    // scope so MainActivity destruction never breaks MCP calls.
     private lateinit var webFrame: FrameLayout
     private lateinit var tabStrip: LinearLayout
-    private val webView: WebView get() = activeBrowserTab().webView
-    private val engine: WebViewEngine get() = activeBrowserTab().engine
+    private val engine: WebViewEngine? get() = BrowserSessionManager.activeTabSnapshot()?.engine
+
+    private val browserUiHost = object : BrowserSessionManager.UiHost {
+        override fun onTabsChanged() {
+            runOnUiThread { renderBrowserTabStrip() }
+        }
+
+        override fun onActiveTabChanged(tab: BrowserSessionManager.BrowserTab) {
+            runOnUiThread {
+                attachActiveBrowserTab(tab)
+                val url = tab.webView.url?.takeIf { it.isNotEmpty() && it != "about:blank" }
+                    ?: tab.lastKnownUrl
+                if (::urlInput.isInitialized && url.isNotEmpty()) {
+                    urlInput.setText(url)
+                }
+            }
+        }
+
+        override fun onFileChooserRequested(
+            callback: ValueCallback<Array<Uri>>,
+            params: WebChromeClient.FileChooserParams,
+        ): Boolean {
+            fileChooserCallback?.onReceiveValue(null)
+            fileChooserCallback = callback
+            return try {
+                fileChooserLauncher.launch(params.createIntent())
+                true
+            } catch (_: Exception) {
+                fileChooserCallback = null
+                callback.onReceiveValue(null)
+                false
+            }
+        }
+    }
 
     // Pending <input type=file> callback from the page (user-side picker).
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
@@ -244,19 +254,7 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        BridgeHub.trafficGuard = trafficGuard
-        // Restore the previous session's tabs (URLs + active tab) so leaving
-        // the app no longer loses every open page. Falls back to one fresh
-        // tab on first run.
-        val restoredTabs = restoreBrowserTabs()
-        if (!restoredTabs) {
-            val firstTab = createBrowserTab()
-            browserTabs.add(firstTab)
-            activeBrowserTabId = firstTab.id
-            BridgeHub.engine = firstTab.engine
-        }
-        BridgeHub.tabController = tabController
-        BridgeHub.onEngineNeeded = engineRecovery
+        BrowserSessionManager.ensureInitialized(applicationContext)
         BridgeHub.onUserHandoff = { reason ->
             runOnUiThread {
                 handoffText.text = reason ?: "Agent paused for manual action."
@@ -346,27 +344,15 @@ class MainActivity : AppCompatActivity() {
         setContentView(root)
 
         showTab(0)
-        activateBrowserTab(activeBrowserTab())
+        BrowserSessionManager.attachUiHost(this, browserUiHost)
         updateStatusBanner()
         updateModeButtons(false)
         startBridgeService()
-
-        if (!restoredTabs && savedInstanceState == null) {
-            webView.loadUrl("https://example.com")
-        }
     }
 
     override fun onStart() {
         super.onStart()
-        // Auto-recover the MCP engine binding whenever the app returns to
-        // the foreground; no manual Browser-tab visit required.
-        if (browserTabs.isNotEmpty()) {
-            BridgeHub.engine = activeBrowserTab().engine
-            BridgeHub.tabController = tabController
-            BridgeHub.onEngineNeeded = engineRecovery
-            for (tab in browserTabs) tab.webView.onResume()
-            attachActiveBrowserTab()
-        }
+        BrowserSessionManager.attachUiHost(this, browserUiHost)
         if (::welcomeScreen.isInitialized && welcomeScreen.visibility == View.VISIBLE) {
             welcomeScreen.setAnimationsRunning(true)
         }
@@ -376,7 +362,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         // Persist tabs before the process can be killed in the background.
-        persistBrowserTabs()
+        BrowserSessionManager.persistNow()
         polling = false
         if (::welcomeScreen.isInitialized && welcomeScreen.visibility == View.VISIBLE) {
             welcomeScreen.setAnimationsRunning(false)
@@ -1462,10 +1448,13 @@ class MainActivity : AppCompatActivity() {
         }
         urlInput.error = null
 
-        val outcome = engine.navigate(target)
+        val activeEngine = engine ?: run {
+            BrowserSessionManager.ensureInitialized(applicationContext)
+            engine
+        } ?: return
+        val outcome = activeEngine.navigate(target)
         if (outcome.outcome == "sent") {
-            activeBrowserTab().lastKnownUrl = target
-            persistBrowserTabs()
+            BrowserSessionManager.recordUserNavigation(target)
             urlInput.setText(target)
             urlInput.setSelection(target.length)
             return
@@ -2031,179 +2020,38 @@ class MainActivity : AppCompatActivity() {
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
     override fun onDestroy() {
-        persistBrowserTabs()
+        BrowserSessionManager.persistNow()
         polling = false
         mainHandler.removeCallbacks(pollTask)
         mainHandler.removeCallbacks(hidePairingRunnable)
         breathAnimator?.cancel()
         bgExec.shutdownNow()
         BridgeHub.onUserHandoff = null
-        // Only clear bindings that still point at this activity instance, so
-        // a recreated activity's fresh bindings are never clobbered.
-        if (browserTabs.any { it.engine === BridgeHub.engine }) BridgeHub.engine = null
-        if (BridgeHub.tabController === tabController) BridgeHub.tabController = null
-        if (BridgeHub.onEngineNeeded === engineRecovery) BridgeHub.onEngineNeeded = null
         fileChooserCallback?.onReceiveValue(null)
         fileChooserCallback = null
-        for (tab in browserTabs) {
-            (tab.webView.parent as? ViewGroup)?.removeView(tab.webView)
-            tab.webView.destroy()
-        }
-        browserTabs.clear()
+        // Detach UI host only — WebViews, tabs, and BridgeHub.engine stay alive
+        // inside BrowserSessionManager so background MCP calls keep working.
+        BrowserSessionManager.detachUiHost(browserUiHost)
         super.onDestroy()
     }
 
-    // --- Browser multi-tab machinery ---
+    // --- Browser multi-tab UI helpers (backed by BrowserSessionManager) ---
 
-    private fun activeBrowserTab(): BrowserTab =
-        browserTabs.firstOrNull { it.id == activeBrowserTabId } ?: browserTabs.first()
-
-    private fun createBrowserTab(restoredId: String? = null): BrowserTab {
-        val tabId = restoredId?.takeIf { it.isNotBlank() } ?: "tab_${nextBrowserTabSeq}"
-        tabId.removePrefix("tab_").toIntOrNull()?.let { seq ->
-            if (seq >= nextBrowserTabSeq) nextBrowserTabSeq = seq + 1
-        }
-        lateinit var tabRef: BrowserTab
-        val tabWebView = WebView(this).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-            )
-            isNestedScrollingEnabled = true
-            // Every tab delegates sandbox decisions to the same TrafficGuard,
-            // and reports committed navigations so the tab list can persist.
-            webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(
-                    view: WebView?,
-                    request: WebResourceRequest?,
-                ): Boolean = trafficGuard.shouldOverrideUrlLoading(view, request)
-
-                override fun shouldInterceptRequest(
-                    view: WebView?,
-                    request: WebResourceRequest?,
-                ): WebResourceResponse? = trafficGuard.shouldInterceptRequest(view, request)
-
-                override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
-                    super.doUpdateVisitedHistory(view, url, isReload)
-                    if (!url.isNullOrEmpty() && url != "about:blank") {
-                        tabRef.lastKnownUrl = url
-                        persistBrowserTabs()
-                    }
-                }
-
-                override fun onPageFinished(view: WebView?, url: String?) {
-                    super.onPageFinished(view, url)
-                    if (!url.isNullOrEmpty() && url != "about:blank") {
-                        tabRef.lastKnownUrl = url
-                    }
-                    tabRef.lastKnownTitle = view?.title ?: tabRef.lastKnownTitle
-                    persistBrowserTabs()
-                    renderBrowserTabStrip()
-                }
-            }
-            webChromeClient = object : WebChromeClient() {
-                override fun onReceivedTitle(view: WebView?, title: String?) {
-                    super.onReceivedTitle(view, title)
-                    if (!title.isNullOrBlank()) {
-                        tabRef.lastKnownTitle = title
-                        renderBrowserTabStrip()
-                    }
-                }
-
-                override fun onConsoleMessage(msg: ConsoleMessage?): Boolean {
-                    if (msg != null) {
-                        BridgeHub.recordConsole(msg.messageLevel().name, msg.message())
-                    }
-                    return super.onConsoleMessage(msg)
-                }
-
-                override fun onShowFileChooser(
-                    view: WebView?,
-                    filePathCallback: ValueCallback<Array<Uri>>?,
-                    fileChooserParams: FileChooserParams?,
-                ): Boolean {
-                    if (filePathCallback == null || fileChooserParams == null) return false
-                    // A still-pending chooser is cancelled before replacing it.
-                    fileChooserCallback?.onReceiveValue(null)
-                    fileChooserCallback = filePathCallback
-                    return try {
-                        fileChooserLauncher.launch(fileChooserParams.createIntent())
-                        true
-                    } catch (_: Exception) {
-                        fileChooserCallback = null
-                        filePathCallback.onReceiveValue(null)
-                        false
-                    }
-                }
-            }
-            settings.javaScriptEnabled = true
-            settings.domStorageEnabled = true
-            settings.allowFileAccess = false
-            settings.allowContentAccess = false
-            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-            settings.safeBrowsingEnabled = true
-        }
-        tabRef = BrowserTab(tabId, tabWebView, WebViewEngine(tabWebView, trafficGuard))
-        return tabRef
-    }
-
-    private fun attachActiveBrowserTab() {
-        if (!::webFrame.isInitialized) return
-        val active = activeBrowserTab()
-        if (active.webView.parent === webFrame && webFrame.childCount == 1) return
+    private fun attachActiveBrowserTab(tab: BrowserSessionManager.BrowserTab? = BrowserSessionManager.activeTabSnapshot()) {
+        if (!::webFrame.isInitialized || tab == null) return
+        if (tab.webView.parent === webFrame && webFrame.childCount == 1) return
         webFrame.removeAllViews()
-        (active.webView.parent as? ViewGroup)?.removeView(active.webView)
-        webFrame.addView(active.webView)
-    }
-
-    private fun activateBrowserTab(tab: BrowserTab) {
-        activeBrowserTabId = tab.id
-        BridgeHub.engine = tab.engine
-        attachActiveBrowserTab()
-        renderBrowserTabStrip()
-        val url = tab.webView.url?.takeIf { it.isNotEmpty() && it != "about:blank" }
-            ?: tab.lastKnownUrl
-        if (::urlInput.isInitialized && url.isNotEmpty()) {
-            urlInput.setText(url)
-        }
-        persistBrowserTabs()
-    }
-
-    private fun openBrowserTab(url: String?): BrowserTab {
-        val tab = createBrowserTab()
-        if (!url.isNullOrEmpty()) tab.lastKnownUrl = url
-        browserTabs.add(tab)
-        activateBrowserTab(tab)
-        if (!url.isNullOrEmpty()) {
-            tab.engine.navigate(url)
-        }
-        return tab
-    }
-
-    private fun closeBrowserTab(tabId: String): Boolean {
-        val tab = browserTabs.firstOrNull { it.id == tabId } ?: return false
-        browserTabs.remove(tab)
         (tab.webView.parent as? ViewGroup)?.removeView(tab.webView)
-        tab.webView.destroy()
-        if (browserTabs.isEmpty()) {
-            // Closing the last tab leaves a fresh blank tab, never zero tabs.
-            val fresh = createBrowserTab()
-            browserTabs.add(fresh)
-            activateBrowserTab(fresh)
-        } else if (activeBrowserTabId == tabId) {
-            activateBrowserTab(browserTabs.last())
-        } else {
-            renderBrowserTabStrip()
-        }
-        persistBrowserTabs()
-        return true
+        webFrame.addView(tab.webView)
     }
 
     private fun renderBrowserTabStrip() {
         if (!::tabStrip.isInitialized) return
+        val tabs = BrowserSessionManager.allTabsSnapshot()
+        val activeId = BrowserSessionManager.activeTabId()
         tabStrip.removeAllViews()
-        for (tab in browserTabs) {
-            val isActive = tab.id == activeBrowserTabId
+        for (tab in tabs) {
+            val isActive = tab.id == activeId
             val chip = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -2217,7 +2065,7 @@ class MainActivity : AppCompatActivity() {
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                 ).apply { rightMargin = dp(6) }
-                setOnClickListener { activateBrowserTab(tab) }
+                setOnClickListener { BrowserSessionManager.activateTabById(tab.id) }
             }
             val label = TextView(this).apply {
                 val host = try {
@@ -2239,7 +2087,7 @@ class MainActivity : AppCompatActivity() {
                 textSize = 13f
                 setTextColor(colMuted)
                 setPadding(dp(6), 0, dp(2), 0)
-                setOnClickListener { closeBrowserTab(tab.id) }
+                setOnClickListener { BrowserSessionManager.closeTab(tab.id) }
             }
             chip.addView(close)
             tabStrip.addView(chip)
@@ -2251,136 +2099,8 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
             setPadding(dp(10), dp(3), dp(10), dp(5))
             background = roundRect(colSurface, colStroke, 12)
-            setOnClickListener { openBrowserTab(null) }
+            setOnClickListener { BrowserSessionManager.openTab(null) }
         }
         tabStrip.addView(add)
-    }
-
-    // --- Browser tab persistence ---
-
-    private fun persistBrowserTabs() {
-        if (browserTabs.isEmpty()) return
-        try {
-            val arr = JSONArray()
-            for (tab in browserTabs) {
-                val rawUrl = tab.webView.url?.takeIf { it.isNotEmpty() && it != "about:blank" }
-                    ?: tab.lastKnownUrl
-                arr.put(
-                    JSONObject()
-                        .put("id", tab.id)
-                        .put("url", BrowserTabStore.sanitizeUrlForPersistence(rawUrl))
-                        .put("title", tab.webView.title?.takeIf { it.isNotBlank() } ?: tab.lastKnownTitle),
-                )
-            }
-            getSharedPreferences(TAB_PREFS, Context.MODE_PRIVATE).edit()
-                .putString("tabs", arr.toString())
-                .putString("active", activeBrowserTabId)
-                .putInt("next_seq", nextBrowserTabSeq)
-                .apply()
-        } catch (_: Exception) {
-            // Persistence is best-effort; never crash browsing over it.
-        }
-    }
-
-    private fun restoreBrowserTabs(): Boolean {
-        val prefs = getSharedPreferences(TAB_PREFS, Context.MODE_PRIVATE)
-        val raw = prefs.getString("tabs", null) ?: return false
-        val arr = try {
-            JSONArray(raw)
-        } catch (_: Exception) {
-            return false
-        }
-        if (arr.length() == 0) return false
-        nextBrowserTabSeq = prefs.getInt("next_seq", 1).coerceAtLeast(1)
-        val savedActiveId = prefs.getString("active", null)
-        var restoredActive: BrowserTab? = null
-        for (i in 0 until minOf(arr.length(), MAX_RESTORED_TABS)) {
-            val obj = arr.optJSONObject(i) ?: continue
-            val savedId = obj.optString("id")
-            val tab = createBrowserTab(savedId.takeIf { id -> browserTabs.none { it.id == id } })
-            tab.lastKnownTitle = obj.optString("title")
-            val url = BrowserTabStore.sanitizeUrlForPersistence(obj.optString("url"))
-            tab.lastKnownUrl = url
-            browserTabs.add(tab)
-            if (tab.id == savedActiveId) restoredActive = tab
-            // Restored URLs pass the same Traffic Sandbox check as any
-            // other navigation; blocked ones stay as blank tabs.
-            if (url.isNotEmpty() && trafficGuard.checkUrl(url) == null) {
-                tab.webView.loadUrl(url)
-            }
-        }
-        if (browserTabs.isEmpty()) return false
-        val active = restoredActive ?: browserTabs.first()
-        activeBrowserTabId = active.id
-        BridgeHub.engine = active.engine
-        return true
-    }
-
-    /** MCP browser_tabs bridge; marshals every call onto the main thread. */
-    private val tabController = object : TabController {
-        override fun listTabs(): List<TabInfo> {
-            var result: List<TabInfo> = emptyList()
-            runOnUiThreadBlocking {
-                result = browserTabs.map { tab ->
-                    TabInfo(
-                        tabId = tab.id,
-                        active = tab.id == activeBrowserTabId,
-                        url = tab.webView.url?.takeIf { it.isNotEmpty() && it != "about:blank" }
-                            ?: tab.lastKnownUrl,
-                        title = tab.webView.title?.takeIf { it.isNotBlank() } ?: tab.lastKnownTitle,
-                    )
-                }
-            }
-            return result
-        }
-
-        override fun openTab(url: String?): String? {
-            var id: String? = null
-            runOnUiThreadBlocking {
-                id = openBrowserTab(url).id
-            }
-            return id
-        }
-
-        override fun switchTab(tabId: String): Boolean {
-            var ok = false
-            runOnUiThreadBlocking {
-                val tab = browserTabs.firstOrNull { it.id == tabId }
-                if (tab != null) {
-                    activateBrowserTab(tab)
-                    ok = true
-                }
-            }
-            return ok
-        }
-
-        override fun closeTab(tabId: String): Boolean {
-            var ok = false
-            runOnUiThreadBlocking {
-                ok = closeBrowserTab(tabId)
-            }
-            return ok
-        }
-    }
-
-    private companion object {
-        const val TAB_PREFS = "browser_tabs"
-        const val MAX_RESTORED_TABS = 12
-    }
-
-    private fun runOnUiThreadBlocking(block: () -> Unit) {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            block()
-            return
-        }
-        val latch = java.util.concurrent.CountDownLatch(1)
-        runOnUiThread {
-            try {
-                block()
-            } finally {
-                latch.countDown()
-            }
-        }
-        latch.await(5, java.util.concurrent.TimeUnit.SECONDS)
     }
 }

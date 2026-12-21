@@ -28,8 +28,10 @@ object BridgeHub {
     @Volatile var pendingUserReason: String? = null
     @Volatile var onUserHandoff: ((String?) -> Unit)? = null
     @Volatile var tabController: TabController? = null
-    /** Re-binds [engine] from the live activity; true when recovered. */
+    /** Re-binds or initializes [engine] in the background; true when recovered. */
     @Volatile var onEngineNeeded: (() -> Boolean)? = null
+    /** Recreates an unresponsive active tab WebView; true when recovered. */
+    @Volatile var onEngineUnresponsive: (() -> Boolean)? = null
 
     val consoleLogs = CopyOnWriteArrayList<String>()
 
@@ -166,6 +168,14 @@ class LocalRpcServer(
         val guard = BridgeHub.trafficGuard
 
         if (name == "browser_status") {
+            if (engineRef == null) {
+                try {
+                    BridgeHub.onEngineNeeded?.invoke()
+                } catch (_: Exception) {
+                }
+                engineRef = BridgeHub.engine
+            }
+            val tabs = BridgeHub.tabController?.listTabs()
             return JSONObject()
                 .put("outcome", "sent")
                 .put("mode", BridgeHub.networkMode)
@@ -173,6 +183,8 @@ class LocalRpcServer(
                 .put("url", engineRef?.currentUrl ?: "")
                 .put("title", engineRef?.currentTitle ?: "")
                 .put("engine_ready", engineRef != null)
+                .put("tab_count", tabs?.size ?: if (engineRef != null) 1 else 0)
+                .put("active_tab_id", tabs?.firstOrNull { it.active }?.tabId ?: JSONObject.NULL)
                 .put("pending_user_reason", BridgeHub.pendingUserReason ?: JSONObject.NULL)
                 .put("policy_mode", guard?.mode?.name?.lowercase() ?: "open_with_guard")
         }
@@ -185,9 +197,8 @@ class LocalRpcServer(
         }
 
         if (engineRef == null) {
-            // Try to recover automatically (activity alive but binding lost)
-            // before giving up; only a destroyed activity stays not-ready,
-            // and reopening Aibrows restores tabs + engine together.
+            // Recover automatically via BrowserSessionManager (even without
+            // MainActivity open) before giving up.
             val recovered = try {
                 BridgeHub.onEngineNeeded?.invoke() == true
             } catch (_: Exception) {
@@ -222,18 +233,27 @@ class LocalRpcServer(
                     engine.snapshot(
                         onlyInteractive = args.optBoolean("only_interactive", true),
                         maxNodes = args.optInt("max_nodes", 120),
+                        offset = args.optInt("offset", 0),
+                        viewportOnly = args.optBoolean("viewport_only", false),
                         onResult = cb,
                     )
                 }
-                try {
-                    JSONObject(snap)
-                } catch (_: Exception) {
-                    JSONObject().put("raw", snap)
+                if (snap == null) {
+                    handleEngineTimeout()
+                } else {
+                    try {
+                        JSONObject(snap)
+                    } catch (_: Exception) {
+                        JSONObject().put("raw", snap)
+                    }
                 }
             }
-            "browser_click" -> outcomeJson(awaitOutcome { cb -> engine.click(args.optString("ref"), cb) })
-            "browser_type" -> outcomeJson(
-                awaitOutcome { cb ->
+            "browser_click" -> {
+                val res = awaitOutcome { cb -> engine.click(args.optString("ref"), cb) }
+                if (res == null) handleEngineTimeout() else outcomeJson(res)
+            }
+            "browser_type" -> {
+                val res = awaitOutcome { cb ->
                     engine.type(
                         ref = args.optString("ref"),
                         text = args.optString("text"),
@@ -241,13 +261,20 @@ class LocalRpcServer(
                         submit = args.optBoolean("submit", false),
                         onResult = cb,
                     )
-                },
-            )
-            "browser_scroll" -> outcomeJson(
-                awaitOutcome { cb ->
-                    engine.scroll(args.optString("direction", "down"), args.optInt("amount", 500), cb)
-                },
-            )
+                }
+                if (res == null) handleEngineTimeout() else outcomeJson(res)
+            }
+            "browser_scroll" -> {
+                val res = awaitOutcome { cb ->
+                    engine.scroll(
+                        direction = args.optString("direction", "down"),
+                        amount = args.optInt("amount", 500),
+                        ref = args.optString("ref").takeIf { it.isNotBlank() },
+                        onResult = cb,
+                    )
+                }
+                if (res == null) handleEngineTimeout() else outcomeJson(res)
+            }
             "browser_screenshot" -> {
                 val b64 = engine.captureScreenshotBase64(args.optInt("max_width", 720), args.optInt("quality", 75))
                 if (b64 == null) {
@@ -358,7 +385,7 @@ class LocalRpcServer(
                         true
                     } else {
                         val snap = awaitString { cb -> engine.snapshot(onlyInteractive = false, maxNodes = 200, onResult = cb) }
-                        snap.contains(targetText, ignoreCase = true)
+                        snap?.contains(targetText, ignoreCase = true) == true
                     }
                     if (urlOk && textOk) {
                         matched = true
@@ -386,6 +413,27 @@ class LocalRpcServer(
         }
     }
 
+    private fun handleEngineTimeout(): JSONObject {
+        val shouldRecover = BrowserSessionManager.recoveryPolicy.recordTimeout(System.currentTimeMillis())
+        if (shouldRecover) {
+            val recovered = try {
+                BridgeHub.onEngineUnresponsive?.invoke() == true
+            } catch (_: Exception) {
+                false
+            }
+            if (recovered) {
+                return JSONObject()
+                    .put("outcome", "unknown")
+                    .put("error_code", "engine_recovered_reloading")
+                    .put("hint", "Active tab became unresponsive and was recreated automatically; retry after a moment.")
+            }
+        }
+        return JSONObject()
+            .put("outcome", "unknown")
+            .put("error_code", "timeout")
+            .put("hint", "WebView did not respond in time; retry or check browser_status.")
+    }
+
     private fun outcomeJson(o: ActionOutcome): JSONObject {
         return JSONObject()
             .put("outcome", o.outcome)
@@ -395,26 +443,30 @@ class LocalRpcServer(
             }
     }
 
-    private fun awaitString(block: ((String) -> Unit) -> Unit): String {
+    private fun awaitString(block: ((String) -> Unit) -> Unit): String? {
         val latch = CountDownLatch(1)
-        val ref = AtomicReference("{}")
+        val ref = AtomicReference<String?>(null)
         block {
             ref.set(it)
             latch.countDown()
         }
-        latch.await(10, TimeUnit.SECONDS)
-        return ref.get()
+        val completed = latch.await(10, TimeUnit.SECONDS)
+        if (!completed) return null
+        BrowserSessionManager.recoveryPolicy.recordSuccess()
+        return ref.get() ?: "{}"
     }
 
-    private fun awaitOutcome(block: ((ActionOutcome) -> Unit) -> Unit): ActionOutcome {
+    private fun awaitOutcome(block: ((ActionOutcome) -> Unit) -> Unit): ActionOutcome? {
         val latch = CountDownLatch(1)
-        val ref = AtomicReference(ActionOutcome("unknown", "timeout", "WebView did not respond in time."))
+        val ref = AtomicReference<ActionOutcome?>(null)
         block {
             ref.set(it)
             latch.countDown()
         }
-        latch.await(10, TimeUnit.SECONDS)
-        return ref.get()
+        val completed = latch.await(10, TimeUnit.SECONDS)
+        if (!completed) return null
+        BrowserSessionManager.recoveryPolicy.recordSuccess()
+        return ref.get() ?: ActionOutcome("unknown", "empty_response", "WebView returned no result.")
     }
 
     private fun readLine(input: BufferedInputStream): String? {

@@ -42,6 +42,7 @@ class BridgeService : Service() {
         val secret = generateSecret()
         BridgeHub.launchSecret = secret
 
+        BrowserSessionManager.ensureInitialized(applicationContext)
         rpcServer = LocalRpcServer(RPC_PORT, secret).also { it.start() }
         val contractDir = copyContractAssets()
         startTsfunnel(secret, contractDir)
