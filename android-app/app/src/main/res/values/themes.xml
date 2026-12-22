@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- MUST stay a light theme: Chromium derives the page color scheme
+         from the WebView's context theme. The framework NoTitleBar theme
+         is dark, which made host-rendered screenshots come out in dark
+         scheme (white text on #222) even on light-mode devices. -->
+    <style name="Theme.BrowsaiHost" parent="Theme.AppCompat.Light.NoActionBar">
+        <item name="android:windowBackground">@android:color/white</item>
+    </style>
+</resources>

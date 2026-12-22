@@ -28,6 +28,25 @@
             </intent-filter>
         </activity>
 
+        <!-- Invisible WebView host: keeps the active WebView attached to a
+             window after MainActivity is destroyed (recents swipe). Own
+             task, so swiping MainActivity away does not destroy it; it
+             sends itself to the back after resume. excludeFromRecents MUST
+             stay false: verified on Android 17 that with true the system
+             removes this task entirely when it is moved to the back,
+             instead of parking it. Tradeoff: the host task shows as its
+             own blank card in recents; swiping that card too (or Close
+             All) falls back to the previous parentless behaviour. -->
+        <activity
+            android:name=".WebViewHostActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize|uiMode"
+            android:excludeFromRecents="false"
+            android:exported="false"
+            android:launchMode="singleInstance"
+            android:resizeableActivity="false"
+            android:taskAffinity="io.github.baliboyish.browsai.host"
+            android:theme="@style/Theme.BrowsaiHost" />
+
         <service
             android:name=".BridgeService"
             android:exported="false"

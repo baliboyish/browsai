@@ -1,7 +1,9 @@
 package io.github.baliboyish.browsai
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.content.MutableContextWrapper
 import android.net.Uri
 import android.os.Handler
@@ -69,11 +71,67 @@ object BrowserSessionManager : TabController {
     private var appContext: Context? = null
     @Volatile private var uiHost: UiHost? = null
     @Volatile private var hostContext: Context? = null
+    @Volatile private var webHostContainer: FrameLayout? = null
+    @Volatile private var webHostContext: Context? = null
+    @Volatile private var webHostStartRequested = false
     @Volatile private var initialized = false
     @Volatile private var wholeDocDrawEnabled = false
     @Volatile private var cachedTabs: List<TabInfo> = emptyList()
 
     fun isUiHostAttached(): Boolean = uiHost != null
+
+    /**
+     * Called by [WebViewHostActivity] on create. While no UI host is showing
+     * tabs, ownership of the active WebView moves into the host window so it
+     * stays attached (and can render offscreen) after MainActivity is gone.
+     * While the UI host is attached, MainActivity owns the active view in its
+     * webFrame and nothing is moved here.
+     */
+    fun registerWebHost(activity: Activity, container: FrameLayout) {
+        webHostContext = activity
+        webHostContainer = container
+        runOnMainBlocking {
+            if (uiHost == null) {
+                activeTabOrNullLocked()?.let { moveTabToWebHostLocked(it) }
+            }
+        }
+    }
+
+    fun unregisterWebHost(activity: Activity) {
+        if (webHostContext === activity) {
+            webHostContext = null
+            webHostContainer = null
+            webHostStartRequested = false
+        }
+    }
+
+    /** Best-effort: silently keeps the old parentless behaviour if blocked. */
+    fun ensureWebHostStarted(context: Context) {
+        if (webHostContainer != null || webHostStartRequested) return
+        webHostStartRequested = true
+        try {
+            context.startActivity(
+                Intent(context, WebViewHostActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+        } catch (e: Exception) {
+            webHostStartRequested = false
+            BridgeHub.recordConsole("DEBUG", "WebView host start blocked: ${e.message}")
+        }
+    }
+
+    /** Main-thread only. Host holds at most the active tab's WebView. */
+    private fun moveTabToWebHostLocked(tab: BrowserTab): Boolean {
+        val container = webHostContainer ?: return false
+        val hostContextRef = webHostContext ?: return false
+        container.removeAllViews()
+        (tab.webView.parent as? ViewGroup)?.removeView(tab.webView)
+        tab.contextWrapper.baseContext = hostContextRef
+        container.addView(tab.webView)
+        tab.webView.onResume()
+        tab.webView.resumeTimers()
+        return true
+    }
 
     /**
      * Immediately binds BridgeHub callbacks without blocking Service.onCreate().
@@ -89,6 +147,7 @@ object BrowserSessionManager : TabController {
     fun ensureInitialized(context: Context): Boolean {
         val app = context.applicationContext
         registerBridgeCallbacks(app)
+        ensureWebHostStarted(context)
 
         var ok = false
         runOnMainBlocking(timeoutMs = 8_000) {
@@ -111,6 +170,7 @@ object BrowserSessionManager : TabController {
                     active.webView.loadUrl(active.lastKnownUrl)
                 }
                 if (uiHost == null) {
+                    moveTabToWebHostLocked(active)
                     preMeasureOffscreenLocked(active.webView, active.desktopMode)
                 }
                 active.webView.onResume()
@@ -148,12 +208,18 @@ object BrowserSessionManager : TabController {
         val app = appContext ?: return
         runOnMainBlocking {
             persistTabsLocked()
+            val active = activeTabOrNullLocked()
             for (tab in browserTabs) {
+                if (tab === active && moveTabToWebHostLocked(tab)) {
+                    // Active WebView stays attached to the host window so it
+                    // can still render offscreen for background screenshots.
+                    continue
+                }
                 (tab.webView.parent as? ViewGroup)?.removeView(tab.webView)
                 tab.contextWrapper.baseContext = app
             }
             // Keep active tab WebView timers/rendering alive for background MCP calls.
-            activeTabOrNullLocked()?.let {
+            active?.let {
                 preMeasureOffscreenLocked(it.webView, it.desktopMode)
                 it.webView.onResume()
                 it.webView.resumeTimers()
@@ -363,6 +429,9 @@ object BrowserSessionManager : TabController {
             }
         }
         if (uiHost == null) {
+            // Background activation (open/switch/close recovery): keep the
+            // new active WebView attached in the host window when available.
+            moveTabToWebHostLocked(tab)
             preMeasureOffscreenLocked(tab.webView, tab.desktopMode)
         }
         tab.webView.onResume()
@@ -478,6 +547,9 @@ object BrowserSessionManager : TabController {
         tab.webView = newWebView
         tab.engine = WebViewEngine(newWebView, trafficGuard)
         applyDesktopModeLocked(tab)
+        if (uiHost == null && tab.id == activeBrowserTabId) {
+            moveTabToWebHostLocked(tab)
+        }
         newWebView.onResume()
         newWebView.resumeTimers()
         if (reloadLastUrl) {
