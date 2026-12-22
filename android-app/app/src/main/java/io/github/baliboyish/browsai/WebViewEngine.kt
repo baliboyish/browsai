@@ -3,10 +3,12 @@ package io.github.baliboyish.browsai
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
+import android.graphics.Picture
 import android.graphics.RectF
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
+import android.util.Log
 import android.view.View
 import android.webkit.WebView
 import org.json.JSONArray
@@ -14,6 +16,7 @@ import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.roundToInt
 
@@ -30,6 +33,20 @@ class WebViewEngine(
         data class Ok(val base64: String) : ScreenshotResult()
         data object BlankFrame : ScreenshotResult()
         data object NoSurface : ScreenshotResult()
+    }
+
+    private data class ShotViewState(
+        val needsForce: Boolean,
+        val attached: Boolean,
+        val shown: Boolean,
+        val windowVisibility: Int,
+        val hasParent: Boolean,
+        val width: Int,
+        val height: Int,
+    )
+
+    private companion object {
+        const val SHOT_TAG = "BrowsAI-Shot"
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -389,6 +406,18 @@ class WebViewEngine(
         // 2. If a navigation just started, wait briefly for initial paint.
         waitForInitialPageLoad(maxWaitMs = 2_500)
 
+        // Detached (parent removed on destroy) or hidden-window WebViews may
+        // never produce a compositor frame in NORMAL mode; escalate per
+        // ScreenshotAttemptPolicy instead of repeating the same draw.
+        val needsForce = onMainSyncOrNull(timeoutMs = 5_000) {
+            ScreenshotAttemptPolicy.needsForcedRendering(
+                attachedToWindow = webView.isAttachedToWindow,
+                shown = webView.isShown,
+                windowVisible = webView.windowVisibility == View.VISIBLE,
+                hasParent = webView.parent != null,
+            )
+        } ?: false
+
         val retryDelays = longArrayOf(0L, 220L, 380L, 600L)
         var bitmap: Bitmap? = null
         var blank = true
@@ -401,11 +430,29 @@ class WebViewEngine(
                     break
                 }
             }
-            waitForVisualFrame(timeoutMs = 450)
-            val forceSw = attempt >= 1
-            val candidate = drawWebViewBitmap(forceSoftwareLayer = forceSw) ?: continue
-            compositeVisibleCanvases(candidate)
+            val mode = ScreenshotAttemptPolicy.modeForAttempt(attempt, needsForce)
+            val frameReady = if (mode == ShotMode.CAPTURE_PICTURE) {
+                true
+            } else {
+                waitForVisualFrame(timeoutMs = 600)
+            }
+            val candidate = when (mode) {
+                ShotMode.NORMAL -> drawWebViewBitmap(forceSoftwareLayer = false, slowDocument = false)
+                ShotMode.SOFTWARE -> drawWebViewBitmap(forceSoftwareLayer = true, slowDocument = false)
+                ShotMode.SLOW_DOCUMENT -> drawWebViewBitmap(forceSoftwareLayer = true, slowDocument = true)
+                ShotMode.CAPTURE_PICTURE -> drawCapturePictureBitmap()
+            } ?: continue
+            // capturePicture rasterizes the whole document; viewport-relative
+            // canvas compositing would misplace elements there, so skip it.
+            if (mode != ShotMode.CAPTURE_PICTURE) {
+                compositeVisibleCanvases(candidate)
+            }
             blank = isBitmapBlank(candidate)
+            Log.d(
+                SHOT_TAG,
+                "attempt=$attempt mode=$mode needsForce=$needsForce frameReady=$frameReady " +
+                    "blank=$blank size=${candidate.width}x${candidate.height} url=$cachedUrl",
+            )
             if (!blank) {
                 bitmap?.recycle()
                 bitmap = candidate
@@ -569,8 +616,8 @@ class WebViewEngine(
         }
     }
 
-    private fun waitForVisualFrame(timeoutMs: Long) {
-        if (Looper.myLooper() == Looper.getMainLooper()) return
+    private fun waitForVisualFrame(timeoutMs: Long): Boolean {
+        if (Looper.myLooper() == Looper.getMainLooper()) return true
         val latch = CountDownLatch(1)
         main.post {
             try {
@@ -589,69 +636,181 @@ class WebViewEngine(
                 latch.countDown()
             }
         }
-        latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        return latch.await(timeoutMs, TimeUnit.MILLISECONDS)
     }
 
-    private fun drawWebViewBitmap(forceSoftwareLayer: Boolean): Bitmap? {
-        if (forceSoftwareLayer && Looper.myLooper() != Looper.getMainLooper()) {
-            val prevLayer = AtomicReference(View.LAYER_TYPE_NONE)
-            val ready = CountDownLatch(1)
-            main.post {
-                try {
-                    prevLayer.set(webView.layerType)
-                    webView.setWillNotDraw(false)
+    /**
+     * Must be called on the main thread. Resumes the WebView and, when it is
+     * detached or its window is hidden (the background cases), tells Chromium
+     * the window is visible, optionally enables slow whole-document draw, and
+     * re-lays out to the offscreen target size. Returns the view state seen
+     * BEFORE any forcing, for diagnostics.
+     */
+    private fun prepareForScreenshotLocked(slowDocument: Boolean): ShotViewState {
+        webView.onResume()
+        webView.resumeTimers()
+        webView.setWillNotDraw(false)
+        if (webView.visibility != View.VISIBLE) {
+            webView.visibility = View.VISIBLE
+        }
+        val state = ShotViewState(
+            needsForce = ScreenshotAttemptPolicy.needsForcedRendering(
+                attachedToWindow = webView.isAttachedToWindow,
+                shown = webView.isShown,
+                windowVisible = webView.windowVisibility == View.VISIBLE,
+                hasParent = webView.parent != null,
+            ),
+            attached = webView.isAttachedToWindow,
+            shown = webView.isShown,
+            windowVisibility = webView.windowVisibility,
+            hasParent = webView.parent != null,
+            width = webView.width,
+            height = webView.height,
+        )
+        if (state.needsForce) {
+            try {
+                webView.dispatchWindowVisibilityChanged(View.VISIBLE)
+            } catch (e: Exception) {
+                Log.d(SHOT_TAG, "dispatchWindowVisibilityChanged failed: ${e.message}")
+            }
+        }
+        if (slowDocument) {
+            try {
+                WebView.enableSlowWholeDocumentDraw()
+            } catch (e: Throwable) {
+                Log.d(SHOT_TAG, "enableSlowWholeDocumentDraw failed: ${e.message}")
+            }
+        }
+        ensureMeasuredLocked(force = state.needsForce)
+        return state
+    }
+
+    private fun drawWebViewBitmap(forceSoftwareLayer: Boolean, slowDocument: Boolean): Bitmap? {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            val prevLayer = webView.layerType
+            val state = prepareForScreenshotLocked(slowDocument)
+            val forced = forceSoftwareLayer || state.needsForce
+            if (forced) {
+                webView.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+            }
+            return try {
+                val (w, h) = ensureMeasuredLocked(force = state.needsForce)
+                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                webView.draw(Canvas(bmp))
+                bmp
+            } finally {
+                if (forced) webView.setLayerType(prevLayer, null)
+            }
+        }
+
+        val prevLayer = AtomicReference(View.LAYER_TYPE_NONE)
+        val stateRef = AtomicReference<ShotViewState?>(null)
+        val forcedRef = AtomicBoolean(false)
+        val ready = CountDownLatch(1)
+        main.post {
+            try {
+                prevLayer.set(webView.layerType)
+                val state = prepareForScreenshotLocked(slowDocument)
+                stateRef.set(state)
+                val forced = forceSoftwareLayer || state.needsForce
+                forcedRef.set(forced)
+                if (forced) {
                     webView.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
-                    ensureMeasuredLocked()
                     webView.requestLayout()
                     // Nudge scroll by 1px and back to force Chromium software
                     // rasterization on detached background WebViews (plain pages
                     // without <canvas> elements).
                     webView.scrollBy(0, 1)
                     webView.scrollBy(0, -1)
-                    webView.invalidate()
-                    webView.postVisualStateCallback(
-                        System.nanoTime(),
-                        object : WebView.VisualStateCallback() {
-                            override fun onComplete(requestId: Long) {
-                                ready.countDown()
-                            }
-                        },
-                    )
-                } catch (_: Exception) {
-                    ready.countDown()
                 }
-            }
-            ready.await(350, TimeUnit.MILLISECONDS)
-            return onMainSyncOrNull(timeoutMs = 10_000) {
-                try {
-                    val (w, h) = ensureMeasuredLocked()
-                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                    val canvas = Canvas(bmp)
-                    webView.draw(canvas)
-                    bmp
-                } finally {
-                    webView.setLayerType(prevLayer.get(), null)
-                }
+                webView.invalidate()
+                // Either signal means a frame/picture was produced; the latch
+                // result is checked by the caller path below instead of
+                // blindly drawing after a fixed timeout.
+                webView.setPictureListener(
+                    object : WebView.PictureListener {
+                        override fun onNewPicture(view: WebView?, picture: Picture?) {
+                            ready.countDown()
+                        }
+                    },
+                )
+                webView.postVisualStateCallback(
+                    System.nanoTime(),
+                    object : WebView.VisualStateCallback() {
+                        override fun onComplete(requestId: Long) {
+                            ready.countDown()
+                        }
+                    },
+                )
+            } catch (_: Exception) {
+                ready.countDown()
             }
         }
+        val frameReady = ready.await(800, TimeUnit.MILLISECONDS)
+        onMainSyncOrNull(timeoutMs = 2_000) {
+            try {
+                webView.setPictureListener(null)
+            } catch (_: Exception) {
+            }
+            true
+        }
+        val st = stateRef.get()
+        Log.d(
+            SHOT_TAG,
+            "draw force=$forceSoftwareLayer slow=$slowDocument frameReady=$frameReady " +
+                "attached=${st?.attached} shown=${st?.shown} windowVis=${st?.windowVisibility} " +
+                "hasParent=${st?.hasParent} size=${st?.width}x${st?.height}",
+        )
         return onMainSyncOrNull(timeoutMs = 10_000) {
-            webView.onResume()
-            webView.resumeTimers()
-            webView.setWillNotDraw(false)
-            val (w, h) = ensureMeasuredLocked()
-            val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(bmp)
-            webView.draw(canvas)
-            bmp
+            try {
+                val (w, h) = ensureMeasuredLocked(force = st?.needsForce == true)
+                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                val canvas = Canvas(bmp)
+                webView.draw(canvas)
+                bmp
+            } finally {
+                webView.setLayerType(prevLayer.get(), null)
+            }
         }
     }
 
-    private fun ensureMeasuredLocked(): Pair<Int, Int> {
+    /**
+     * Last-resort rasterization via the legacy whole-document picture API,
+     * which does not depend on a window-attached compositor surface. Must be
+     * called on the main thread.
+     */
+    private fun drawCapturePictureLocked(): Bitmap? {
+        return try {
+            prepareForScreenshotLocked(slowDocument = true)
+            webView.setLayerType(View.LAYER_TYPE_SOFTWARE, null)
+            val pic: Picture? = webView.capturePicture()
+            val w = pic?.width ?: 0
+            val h = pic?.height ?: 0
+            Log.d(SHOT_TAG, "capturePicture size=${w}x$h")
+            if (w <= 0 || h <= 0 || w > 4096 || h > 8192) {
+                null
+            } else {
+                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                pic?.draw(Canvas(bmp))
+                bmp
+            }
+        } catch (e: Throwable) {
+            Log.d(SHOT_TAG, "capturePicture failed: ${e.message}")
+            null
+        }
+    }
+
+    private fun drawCapturePictureBitmap(): Bitmap? {
+        if (Looper.myLooper() == Looper.getMainLooper()) return drawCapturePictureLocked()
+        return onMainSyncOrNull(timeoutMs = 10_000) { drawCapturePictureLocked() }
+    }
+
+    private fun ensureMeasuredLocked(force: Boolean = false): Pair<Int, Int> {
         var w = webView.width
         var h = webView.height
         val targetW = if (desktopMode) DesktopModeConfig.DESKTOP_OFFSCREEN_WIDTH else DesktopModeConfig.MOBILE_OFFSCREEN_WIDTH
         val targetH = if (desktopMode) DesktopModeConfig.DESKTOP_OFFSCREEN_HEIGHT else DesktopModeConfig.MOBILE_OFFSCREEN_HEIGHT
-        if (w <= 0 || h <= 0) {
+        if (force || w <= 0 || h <= 0) {
             w = targetW
             h = targetH
             webView.measure(
